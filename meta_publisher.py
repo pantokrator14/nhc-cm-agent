@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 GRAPH_API_BASE_URL = "https://graph.facebook.com/v21.0"
 DEFAULT_POLL_INTERVAL_SECONDS = 10
 DEFAULT_POLL_TIMEOUT_SECONDS = 180
+DEFAULT_PUBLISH_RETRY_DELAYS = (5.0, 10.0)
 
 
 class MetaPublisherError(RuntimeError):
@@ -176,34 +177,72 @@ async def _wait_for_container_ready(
         await asyncio.sleep(min(poll_interval, remaining))
 
 
+def _is_transient_publish_error(response: httpx.Response) -> bool:
+    """Return True when Meta returns a transient/internal error safe to retry on `media_publish`."""
+    if response.status_code >= 500:
+        return True
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    if error.get("is_transient") is True:
+        return True
+    code = error.get("code")
+    subcode = error.get("error_subcode")
+    return code in {-1, 2} or subcode in {2207032}
+
+
 async def _publish_container(
     client: httpx.AsyncClient,
     ig_user_id: str,
     creation_id: str,
     access_token: str,
+    retry_delays: tuple[float, ...] = DEFAULT_PUBLISH_RETRY_DELAYS,
 ) -> str:
     endpoint = f"{GRAPH_API_BASE_URL}/{ig_user_id}/media_publish"
-    response = await client.post(
-        endpoint,
-        data={
-            "creation_id": creation_id,
-            "access_token": access_token,
-        },
-    )
-    if response.is_error:
+    max_attempts = 1 + len(retry_delays)
+
+    for attempt in range(1, max_attempts + 1):
+        response = await client.post(
+            endpoint,
+            data={
+                "creation_id": creation_id,
+                "access_token": access_token,
+            },
+        )
+        if not response.is_error:
+            payload = response.json()
+            media_id = payload.get("id")
+            if not media_id:
+                raise MetaPublisherError(
+                    f"Meta no devolvió el ID de publicación tras media_publish: {payload}"
+                )
+            logger.info("Publicación exitosa en Instagram. media_id=%s", media_id)
+            return str(media_id)
+
+        err_msg = _extract_meta_error(response)
+        if attempt < max_attempts and _is_transient_publish_error(response):
+            delay = retry_delays[attempt - 1]
+            logger.warning(
+                "Error transitorio al publicar contenedor %s (intento %s/%s): %s. "
+                "Reintentando en %.1fs...",
+                creation_id,
+                attempt,
+                max_attempts,
+                err_msg,
+                delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            continue
         raise MetaPublisherError(
-            f"Error al publicar contenedor {creation_id}: {_extract_meta_error(response)}"
+            f"Error al publicar contenedor {creation_id}: {err_msg}"
         )
 
-    payload = response.json()
-    media_id = payload.get("id")
-    if not media_id:
-        raise MetaPublisherError(
-            f"Meta no devolvió el ID de publicación tras media_publish: {payload}"
-        )
-
-    logger.info("Publicación exitosa en Instagram. media_id=%s", media_id)
-    return str(media_id)
+    raise MetaPublisherError(f"Error al publicar contenedor {creation_id}: sin respuesta")
 
 
 async def publish_to_instagram(

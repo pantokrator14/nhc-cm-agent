@@ -108,6 +108,17 @@ def _wait_for_local_callback(port: int) -> str:
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path != "/" or ("code" not in qs and "error" not in qs):
+                self.send_response(204 if parsed.path != "/" else 200)
+                if parsed.path == "/":
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body><p>Esperando redireccion OAuth de Google...</p></body></html>"
+                    )
+                else:
+                    self.end_headers()
+                return
             if "code" in qs and qs["code"]:
                 captured["code"] = qs["code"][0]
                 body = (
