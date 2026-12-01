@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -396,7 +396,9 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
                                     "data": [
                                         {
                                             "id": "mid_nontext",
-                                            "created_time": "2026-11-25T14:00:00+0000",
+                                            "created_time": (
+                                                datetime.now(timezone.utc) - timedelta(hours=2)
+                                            ).strftime("%Y-%m-%dT%H:%M:%S+0000"),
                                             "from": {"id": "user-9", "username": "laura"},
                                             "message": "",
                                         }
@@ -669,7 +671,9 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
                                     "data": [
                                         {
                                             "id": "mid_new",
-                                            "created_time": "2026-11-24T14:00:00+0000",
+                                            "created_time": (
+                                                datetime.now(timezone.utc) - timedelta(hours=1)
+                                            ).strftime("%Y-%m-%dT%H:%M:%S+0000"),
                                             "from": {"id": "user-1", "username": "maria"},
                                             "message": "Hola, ¿info del programa?",
                                         }
@@ -683,13 +687,17 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
                                     "data": [
                                         {
                                             "id": "mid_own",
-                                            "created_time": "2026-11-24T13:00:00+0000",
+                                            "created_time": (
+                                                datetime.now(timezone.utc) - timedelta(hours=2)
+                                            ).strftime("%Y-%m-%dT%H:%M:%S+0000"),
                                             "from": {"id": "ig-123", "username": "nelhealthcoach"},
                                             "message": "¡Claro! Te escribo.",
                                         },
                                         {
                                             "id": "mid_old_user",
-                                            "created_time": "2026-11-24T12:00:00+0000",
+                                            "created_time": (
+                                                datetime.now(timezone.utc) - timedelta(hours=3)
+                                            ).strftime("%Y-%m-%dT%H:%M:%S+0000"),
                                             "from": {"id": "user-2", "username": "ana"},
                                             "message": "Pregunta ya respondida",
                                         },

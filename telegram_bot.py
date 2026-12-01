@@ -3333,7 +3333,8 @@ class NelHealthCoachBot:
                 "<b>Qué revisar en Meta / Instagram:</b>\n"
                 "1. En la app de Instagram: <i>Configuración → Mensajes y respuestas a historias → Controles de mensajes → Herramientas conectadas → Permitir acceso a los mensajes</i> (activado).\n"
                 "2. En Meta App Dashboard: permiso <code>instagram_manage_messages</code> (o <code>pages_messaging</code>) con <b>Acceso avanzado</b> y app en modo <b>Live</b>.\n"
-                "3. Webhook suscrito a <code>comments</code>, <code>messages</code> y <code>standby</code>.",
+                "3. Webhook suscrito a <code>comments</code>, <code>messages</code> y <code>standby</code>.\n\n"
+                "ℹ️ <i>El flujo automático principal (Private Reply + respuesta pública por palabra clave en comentarios) funciona sin App Review y sigue activo.</i>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -3359,7 +3360,8 @@ class NelHealthCoachBot:
             "casi siempre significa una de estas 3 cosas:\n"
             "• Tu App en <code>developers.facebook.com</code> sigue en <b>Modo Desarrollo</b> o con <b>Acceso Estándar</b> en <code>instagram_manage_messages</code> (Meta oculta mensajes de cuentas públicas que no sean Testers hasta aprobar <i>App Review / Acceso Avanzado</i>).\n"
             "• La solicitud está en <i>Solicitudes ocultas/spam</i> o lleva >30 días sin actividad (Meta no la expone por API).\n"
-            "• En Instagram móvil: <i>Herramientas conectadas → Permitir acceso a los mensajes</i>."
+            "• En Instagram móvil: <i>Herramientas conectadas → Permitir acceso a los mensajes</i>.\n\n"
+            "ℹ️ <i>Mientras tanto, el flujo automático principal (Private Reply + respuesta pública por palabra clave en comentarios) funciona sin App Review y sigue activo.</i>"
             if threads_count == 0
             else "\n\n<i>Nota: Meta solo expone solicitudes activas de los últimos 30 días y requiere tener activado 'Permitir acceso a los mensajes' en Instagram.</i>"
         )

@@ -928,6 +928,28 @@ async def _resolve_linked_page_credentials(
         return None
 
 
+def _is_standard_access_dm_error(error_msg: str | None) -> bool:
+    """Return True when Meta error indicates Standard Access / missing App Review for IG DMs."""
+    if not error_msg:
+        return False
+    lower = error_msg.lower()
+    markers = (
+        "instagram_manage_messages",
+        "pages_messaging",
+        "code=10)",
+        "code=10,",
+        "code=200",
+        "code=230",
+        "code=3)",
+        "code=3,",
+        "permission",
+        "app review",
+        "standard access",
+        "capability",
+    )
+    return any(marker in lower for marker in markers)
+
+
 async def fetch_instagram_dm_messages_detailed(
     ig_user_id: str,
     access_token: str,
@@ -992,16 +1014,32 @@ async def fetch_instagram_dm_messages_detailed(
                     break
 
             if not any_success:
-                logger.warning(
-                    "Polling Conversations IG no disponible: %s",
-                    last_error or "Error desconocido",
-                )
+                if _is_standard_access_dm_error(last_error):
+                    logger.warning(
+                        "Polling Conversations IG limitado por Acceso Estándar / permisos en "
+                        "instagram_manage_messages (%s). El ciclo de polling continúa sin interrupciones; "
+                        "la respuesta privada por palabra clave en comentarios (has_keyword_cta) "
+                        "funciona sin App Review y sigue activa.",
+                        last_error,
+                    )
+                else:
+                    logger.warning(
+                        "Polling Conversations IG no disponible: %s. El flujo principal de "
+                        "Private Reply por palabra clave en comentarios (has_keyword_cta) sigue activo.",
+                        last_error or "Error desconocido",
+                    )
                 return [], 0, last_error or "Error consultando Conversations API de Meta"
     except Exception as exc:
         logger.warning("Error consultando Conversations API de IG: %s", exc)
         return [], 0, str(exc)
 
     threads = list(threads_by_id.values())
+    if not threads:
+        logger.warning(
+            "Conversations API de Meta devolvió 0 hilos IG (posible Modo Desarrollo o Acceso Estándar "
+            "en instagram_manage_messages sin App Review). El ciclo de polling continúa; la automatización "
+            "principal de Private Reply por palabra clave en comentarios (has_keyword_cta) sigue operativa."
+        )
     collected: list[dict[str, str]] = []
     for thread in threads:
         participants_map: dict[str, str] = {}

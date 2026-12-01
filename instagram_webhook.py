@@ -19,9 +19,14 @@ from drive_service import (
     is_comment_processed,
     mark_comment_processed,
 )
-from meta_publisher import GRAPH_API_BASE_URL, _extract_meta_error
+from meta_publisher import (
+    GRAPH_API_BASE_URL,
+    _extract_meta_error,
+    _resolve_linked_page_credentials,
+)
 
 logger = logging.getLogger(__name__)
+_INFLIGHT_COMMENT_IDS: set[str] = set()
 
 
 def _keyword_matches(keyword: str, comment_text: str) -> bool:
@@ -99,6 +104,31 @@ async def _send_private_dm(
         "access_token": access_token,
     }
     response = await client.post(endpoint, json=payload)
+    if response.is_error and response.status_code in {400, 404}:
+        primary_status = response.status_code
+        primary_error = _extract_meta_error(response)
+        page_creds = await _resolve_linked_page_credentials(
+            client, ig_user_id, access_token
+        )
+        if page_creds is not None:
+            page_id, page_token = page_creds
+            logger.info(
+                "Private Reply en /%s/messages devolvió HTTP %d (%s); "
+                "reintentando fallback via /%s/messages para comment_id=%s.",
+                ig_user_id,
+                primary_status,
+                primary_error,
+                page_id,
+                comment_id,
+            )
+            response = await client.post(
+                f"{GRAPH_API_BASE_URL}/{page_id}/messages",
+                json={
+                    "recipient": {"comment_id": comment_id},
+                    "message": {"text": message_text},
+                    "access_token": page_token,
+                },
+            )
     if response.is_error:
         logger.error(
             "Error enviando DM automático para comment_id=%s: %s",
@@ -146,6 +176,15 @@ async def _process_comment_event(
     from_id: str = "",
     interaction_callback: Callable[..., Awaitable[None]] | None = None,
 ) -> None:
+    if comment_id in _INFLIGHT_COMMENT_IDS:
+        logger.info(
+            "comment_id=%s ya está en procesamiento; se omite duplicado concurrente.",
+            comment_id,
+        )
+        return
+    _INFLIGHT_COMMENT_IDS.add(comment_id)
+    dm_sent = False
+    reply_sent = False
     try:
         already_processed = await asyncio.to_thread(
             is_comment_processed,
@@ -153,7 +192,7 @@ async def _process_comment_event(
             settings.state_file_path,
         )
         if already_processed:
-            logger.debug("comment_id=%s ya fue procesado; se omite duplicado.", comment_id)
+            logger.info("comment_id=%s ya fue procesado; se omite duplicado.", comment_id)
             return
 
         active_token = await asyncio.to_thread(
@@ -190,15 +229,13 @@ async def _process_comment_event(
         public_reply_text = str(media_record.get("public_reply_text", "")).strip()
 
         logger.info(
-            "Palabra clave '%s' detectada en comment_id=%s (media_id=%s, user=@%s).",
+            "Palabra clave '%s' detectada en comment_id=%s (media_id=%s, user=@%s). Ejecutando respuesta desatendida.",
             keyword,
             comment_id,
             media_id,
             username or "desconocido",
         )
 
-        dm_sent = False
-        reply_sent = False
         dm_text = _render_dm_message(
             dm_message=dm_message,
             keyword=keyword,
@@ -230,17 +267,6 @@ async def _process_comment_event(
                     comment_id=comment_id,
                     reply_text=public_reply_text,
                 )
-
-        if dm_sent or reply_sent:
-            await asyncio.to_thread(
-                mark_comment_processed,
-                comment_id=comment_id,
-                media_id=media_id,
-                username=username,
-                dm_sent=dm_sent,
-                reply_sent=reply_sent,
-                state_path=settings.state_file_path,
-            )
     except Exception as exc:
         logger.exception(
             "Error inesperado procesando comentario comment_id=%s (media_id=%s): %s",
@@ -248,6 +274,25 @@ async def _process_comment_event(
             media_id,
             exc,
         )
+    finally:
+        if dm_sent or reply_sent:
+            try:
+                await asyncio.to_thread(
+                    mark_comment_processed,
+                    comment_id=comment_id,
+                    media_id=media_id,
+                    username=username,
+                    dm_sent=dm_sent,
+                    reply_sent=reply_sent,
+                    state_path=settings.state_file_path,
+                )
+            except Exception as mark_exc:
+                logger.exception(
+                    "No se pudo persistir mark_comment_processed para comment_id=%s: %s",
+                    comment_id,
+                    mark_exc,
+                )
+        _INFLIGHT_COMMENT_IDS.discard(comment_id)
 
 
 async def _process_dm_event(
@@ -327,6 +372,7 @@ def create_webhook_app(
 
         entries = payload.get("entry")
         if not isinstance(entries, list):
+            logger.info("Webhook IG recibido sin lista 'entry' válida; payload descartado.")
             return {"status": "ignored"}
 
         for entry in entries:
@@ -337,11 +383,21 @@ def create_webhook_app(
             changes = entry.get("changes")
             if isinstance(changes, list):
                 for change in changes:
-                    if not isinstance(change, dict) or change.get("field") != "comments":
+                    if not isinstance(change, dict):
+                        continue
+                    field = str(change.get("field", "")).strip()
+                    if field != "comments":
+                        logger.info(
+                            "Webhook IG evento changes/%s descartado (solo se procesa field='comments').",
+                            field or "desconocido",
+                        )
                         continue
 
                     value = change.get("value")
                     if not isinstance(value, dict):
+                        logger.info(
+                            "Webhook IG evento changes/comments descartado (sin objeto 'value')."
+                        )
                         continue
 
                     comment_id = str(value.get("id", "")).strip()
@@ -353,12 +409,29 @@ def create_webhook_app(
                     username = str(from_obj.get("username", "")).strip()
 
                     if not comment_id or not media_id:
+                        logger.info(
+                            "Webhook IG evento changes/comments descartado (faltan IDs: comment_id=%s, media_id=%s, sender_id=%s).",
+                            comment_id or "N/A",
+                            media_id or "N/A",
+                            from_id or "N/A",
+                        )
                         continue
 
                     if from_id and from_id == settings.ig_user_id:
-                        logger.debug("Comentario propio (%s) ignorado.", comment_id)
+                        logger.info(
+                            "Webhook IG evento changes/comments descartado (comentario propio: comment_id=%s, sender_id=%s).",
+                            comment_id,
+                            from_id,
+                        )
                         continue
 
+                    logger.info(
+                        "Webhook IG evento changes/comments encolado (comment_id=%s, media_id=%s, sender_id=%s, user=@%s).",
+                        comment_id,
+                        media_id,
+                        from_id or "N/A",
+                        username or "desconocido",
+                    )
                     background_tasks.add_task(
                         _process_comment_event,
                         settings,
@@ -378,18 +451,49 @@ def create_webhook_app(
                 for event in dm_events:
                     if not isinstance(event, dict):
                         continue
-                    msg_obj = event.get("message")
-                    if not isinstance(msg_obj, dict) or msg_obj.get("is_echo"):
-                        continue
                     sender_obj = event.get("sender") if isinstance(event.get("sender"), dict) else {}
                     sender_id = str(sender_obj.get("id", "")).strip()
+                    msg_obj = event.get("message")
+                    if not isinstance(msg_obj, dict):
+                        logger.info(
+                            "Webhook IG evento %s descartado (sin objeto 'message', sender_id=%s).",
+                            dm_bucket_key,
+                            sender_id or "N/A",
+                        )
+                        continue
                     mid = str(msg_obj.get("mid", "")).strip()
+                    if msg_obj.get("is_echo"):
+                        logger.info(
+                            "Webhook IG evento %s descartado (eco saliente is_echo=True, mid=%s, sender_id=%s).",
+                            dm_bucket_key,
+                            mid or "N/A",
+                            sender_id or "N/A",
+                        )
+                        continue
                     msg_text = str(msg_obj.get("text", ""))
                     if not sender_id or not mid or not msg_text.strip():
+                        logger.info(
+                            "Webhook IG evento %s descartado (datos incompletos o sin texto, mid=%s, sender_id=%s).",
+                            dm_bucket_key,
+                            mid or "N/A",
+                            sender_id or "N/A",
+                        )
                         continue
                     if sender_id == settings.ig_user_id:
+                        logger.info(
+                            "Webhook IG evento %s descartado (mensaje propio, mid=%s, sender_id=%s).",
+                            dm_bucket_key,
+                            mid,
+                            sender_id,
+                        )
                         continue
 
+                    logger.info(
+                        "Webhook IG evento %s encolado (mid=%s, sender_id=%s).",
+                        dm_bucket_key,
+                        mid,
+                        sender_id,
+                    )
                     background_tasks.add_task(
                         _process_dm_event,
                         settings,

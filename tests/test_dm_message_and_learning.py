@@ -6,13 +6,18 @@ import asyncio
 import tempfile
 import unittest
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+from fastapi.testclient import TestClient
+
 import drive_service
 import gemini_agent
 import instagram_webhook
+import meta_publisher
 from tests.test_bot_workflows import _make_bot, _make_settings
 
 
@@ -223,6 +228,307 @@ class TestWebhookCustomDmSending(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://nelhealthcoach.com", mock_dm.await_args.kwargs["message_text"])
             mock_reply.assert_awaited_once()
             self.assertTrue(drive_service.is_comment_processed("cmt_123", settings.state_file_path))
+
+    async def test_send_private_dm_falls_back_to_linked_page_on_400_and_404(self) -> None:
+        for error_status in (400, 404):
+            with self.subTest(error_status=error_status):
+                post_calls: list[tuple[str, dict]] = []
+
+                async def _mock_post(url: str, json: dict | None = None, **kwargs):
+                    post_calls.append((url, dict(json or {})))
+                    if "/ig_123/messages" in url:
+                        return httpx.Response(
+                            status_code=error_status,
+                            json={"error": {"message": "Unsupported post request", "code": 100}},
+                            request=httpx.Request("POST", url),
+                        )
+                    if "/page_999/messages" in url:
+                        return httpx.Response(
+                            status_code=200,
+                            json={"message_id": "mid_fallback_ok"},
+                            request=httpx.Request("POST", url),
+                        )
+                    raise AssertionError(f"Unexpected POST URL: {url}")
+
+                client = MagicMock(spec=httpx.AsyncClient)
+                client.post = AsyncMock(side_effect=_mock_post)
+
+                with patch.object(
+                    instagram_webhook,
+                    "_resolve_linked_page_credentials",
+                    new=AsyncMock(return_value=("page_999", "page_tok_xyz")),
+                ) as mock_resolve:
+                    ok = await instagram_webhook._send_private_dm(
+                        client=client,
+                        ig_user_id="ig_123",
+                        access_token="ig_tok_abc",
+                        comment_id="cmt_fallback_1",
+                        message_text="¡Hola! 💚",
+                    )
+
+                self.assertTrue(ok)
+                mock_resolve.assert_awaited_once()
+                self.assertEqual(len(post_calls), 2)
+                self.assertTrue(post_calls[0][0].endswith("/ig_123/messages"))
+                self.assertEqual(post_calls[0][1]["recipient"], {"comment_id": "cmt_fallback_1"})
+                self.assertTrue(post_calls[1][0].endswith("/page_999/messages"))
+                self.assertEqual(post_calls[1][1]["recipient"], {"comment_id": "cmt_fallback_1"})
+                self.assertEqual(post_calls[1][1]["access_token"], "page_tok_xyz")
+
+    async def test_keyword_comment_runs_unattended_and_respects_single_private_reply_idempotency(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            settings = _make_settings(tmp, sa)
+
+            drive_service.save_published_media(
+                media_id="media_auto_1",
+                has_keyword_cta=True,
+                keyword="GLUCOSA",
+                target_link="",
+                public_reply_text="¡Te escribí por privado! 💚",
+                dm_message="¡Hola {username}! 💚",
+                file_id="f_auto",
+                state_path=settings.state_file_path,
+            )
+
+            interaction_cb = AsyncMock()
+            with patch.object(
+                instagram_webhook,
+                "_send_private_dm",
+                new=AsyncMock(return_value=True),
+            ) as mock_dm, patch.object(
+                instagram_webhook,
+                "_send_public_reply",
+                new=AsyncMock(return_value=True),
+            ) as mock_reply:
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_once_1",
+                    media_id="media_auto_1",
+                    comment_text="GLUCOSA",
+                    username="carlos",
+                    from_id="user_88",
+                    interaction_callback=interaction_cb,
+                )
+                # Duplicate delivery for the same comment_id must not send a second Private Reply
+                await instagram_webhook._process_comment_event(
+                    settings=settings,
+                    comment_id="cmt_once_1",
+                    media_id="media_auto_1",
+                    comment_text="GLUCOSA",
+                    username="carlos",
+                    from_id="user_88",
+                    interaction_callback=interaction_cb,
+                )
+
+            interaction_cb.assert_not_awaited()
+            mock_dm.assert_awaited_once()
+            mock_reply.assert_awaited_once()
+
+    def test_webhook_logs_changes_messaging_and_standby_traceability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            settings = _make_settings(tmp, sa)
+            app = instagram_webhook.create_webhook_app(settings)
+
+            payload = {
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "field": "comments",
+                                "value": {
+                                    "id": "cmt_log_1",
+                                    "text": "GLUCOSA",
+                                    "media": {"id": "media_log_1"},
+                                    "from": {"id": "user_1", "username": "ana"},
+                                },
+                            },
+                            {
+                                "field": "mentions",
+                                "value": {"comment_id": "x"},
+                            },
+                        ],
+                        "messaging": [
+                            {
+                                "sender": {"id": "user_2"},
+                                "message": {"mid": "mid_msg_1", "text": "Hola"},
+                            }
+                        ],
+                        "standby": [
+                            {
+                                "sender": {"id": "ig-123"},
+                                "message": {"mid": "mid_own_1", "text": "Eco", "is_echo": True},
+                            },
+                            {
+                                "sender": {"id": "user_3"},
+                                "message": {"mid": "mid_stby_1", "text": "Info"},
+                            },
+                        ],
+                    }
+                ]
+            }
+
+            with patch.object(
+                instagram_webhook,
+                "_process_comment_event",
+                new=AsyncMock(),
+            ), patch.object(
+                instagram_webhook,
+                "_process_dm_event",
+                new=AsyncMock(),
+            ), self.assertLogs(instagram_webhook.logger, level="INFO") as logs:
+                client = TestClient(app)
+                resp = client.post("/webhook/instagram", json=payload)
+
+            self.assertEqual(resp.status_code, 200)
+            joined = "\n".join(logs.output)
+            self.assertIn("changes/comments encolado", joined)
+            self.assertIn("cmt_log_1", joined)
+            self.assertIn("changes/mentions descartado", joined)
+            self.assertIn("evento messaging encolado", joined)
+            self.assertIn("mid_msg_1", joined)
+            self.assertIn("evento standby descartado", joined)
+            self.assertIn("evento standby encolado", joined)
+            self.assertIn("mid_stby_1", joined)
+
+    async def test_fetch_dm_messages_logs_clean_warning_on_zero_threads_and_standard_access(self) -> None:
+        async def _mock_get_empty(url: str, params: dict | None = None):
+            if "/me/accounts" in url:
+                return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", url))
+            return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", url))
+
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=_mock_get_empty)
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=mock_client)
+        cm.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("meta_publisher.httpx.AsyncClient", return_value=cm), self.assertLogs(
+            meta_publisher.logger, level="WARNING"
+        ) as logs_empty:
+            msgs, threads_count, err = await meta_publisher.fetch_instagram_dm_messages_detailed(
+                ig_user_id="ig-123",
+                access_token="tok",
+            )
+        self.assertEqual(msgs, [])
+        self.assertEqual(threads_count, 0)
+        self.assertIsNone(err)
+        self.assertIn("has_keyword_cta", "\n".join(logs_empty.output))
+
+        async def _mock_get_perm_err(url: str, params: dict | None = None):
+            if "/me/accounts" in url:
+                return httpx.Response(200, json={"data": []}, request=httpx.Request("GET", url))
+            return httpx.Response(
+                403,
+                json={"error": {"message": "Requires instagram_manage_messages", "code": 200}},
+                request=httpx.Request("GET", url),
+            )
+
+        mock_client_err = MagicMock()
+        mock_client_err.get = AsyncMock(side_effect=_mock_get_perm_err)
+        cm_err = MagicMock()
+        cm_err.__aenter__ = AsyncMock(return_value=mock_client_err)
+        cm_err.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("meta_publisher.httpx.AsyncClient", return_value=cm_err), self.assertLogs(
+            meta_publisher.logger, level="WARNING"
+        ) as logs_err:
+            msgs2, threads2, err2 = await meta_publisher.fetch_instagram_dm_messages_detailed(
+                ig_user_id="ig-123",
+                access_token="tok",
+            )
+        self.assertEqual(msgs2, [])
+        self.assertEqual(threads2, 0)
+        self.assertIn("instagram_manage_messages", err2 or "")
+        self.assertIn("Acceso Estándar", "\n".join(logs_err.output))
+
+
+class TestBrandVoiceAndManualMaestroAlignment(unittest.TestCase):
+    def test_brand_voice_context_and_closing_normalization(self) -> None:
+        self.assertEqual(
+            gemini_agent.MANDATORY_CAPTION_CLOSING,
+            "Recuerda, tu comida, tu mejor medicina.",
+        )
+        for instr in (
+            gemini_agent.PROPOSAL_SYSTEM_INSTRUCTION,
+            gemini_agent.REVISION_SYSTEM_INSTRUCTION,
+            gemini_agent.TRENDS_IDEAS_SYSTEM_INSTRUCTION,
+        ):
+            self.assertIn("Manuel de Jesús Martínez", instr)
+            self.assertIn("Reto 3S Nel", instr)
+            self.assertIn("Eje Intestino-Cerebro", instr)
+            self.assertIn("7:00 AM", instr)
+
+        legacy_colon_cap, _ = gemini_agent._enforce_caption_and_hashtags(
+            "Texto educativo corto.\n\nRecuerda: tu comida, tu mejor medicina.",
+            "#Salud #Metabolismo",
+        )
+        self.assertTrue(legacy_colon_cap.endswith("Recuerda, tu comida, tu mejor medicina."))
+        self.assertEqual(legacy_colon_cap.lower().count("tu comida, tu mejor medicina"), 1)
+
+        comma_cap, _ = gemini_agent._enforce_caption_and_hashtags(
+            "Texto educativo corto.\n\nRecuerda, tu comida, tu mejor medicina.",
+            "#Salud #Metabolismo",
+        )
+        self.assertEqual(comma_cap.lower().count("tu comida, tu mejor medicina"), 1)
+
+    def test_ig_reply_and_script_pass_brand_voice_system_instruction(self) -> None:
+        fake_reply_res = gemini_agent.IgReplySuggestions(
+            intent_summary="Consulta de precios",
+            options=["¡Hola! La Consulta 1 a 1 está en $60 USD lanzamiento."],
+        )
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(
+            parsed=fake_reply_res,
+            text="",
+        )
+        with patch.object(
+            gemini_agent,
+            "_resolve_client_and_model",
+            return_value=(fake_client, "gemini-2.5-flash"),
+        ):
+            res = gemini_agent.generate_ig_reply_suggestions(
+                interaction_type="DM",
+                sender_label="@maria",
+                message_text="¿Cuánto cuesta la consulta?",
+            )
+        self.assertEqual(len(res.options), 1)
+        cfg = fake_client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(cfg.system_instruction, gemini_agent.NEL_BRAND_VOICE_CONTEXT)
+
+        fake_script_res = gemini_agent.VideoScriptResult(
+            title="Luz solar al amanecer",
+            format_type="MAIN",
+            hook_0_3s="A mis 60 años hago esto cada mañana.",
+            body_3_45s="La luz solar sincroniza tu biología circadiana.",
+            cta_45_60s="Comenta LUZ. Recuerda, tu comida, tu mejor medicina. M.",
+            recording_notes="Luz natural frente a cámara.",
+            caption="La luz del amanecer regula tus hormonas.",
+            hashtags="#BiologiaCircadiana #Salud #Habitos #Energia #NelHealthCoach",
+        )
+        fake_client.models.generate_content.reset_mock()
+        fake_client.models.generate_content.return_value = SimpleNamespace(
+            parsed=fake_script_res,
+            text="",
+        )
+        with patch.object(
+            gemini_agent,
+            "_resolve_client_and_model",
+            return_value=(fake_client, "gemini-2.5-flash"),
+        ):
+            script_out = gemini_agent.generate_video_script("Luz solar")
+        self.assertTrue(
+            script_out.caption.endswith("Recuerda, tu comida, tu mejor medicina.")
+        )
+        cfg_script = fake_client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(cfg_script.system_instruction, gemini_agent.NEL_BRAND_VOICE_CONTEXT)
 
 
 class TestTelegramDmDisplayEditAndLearningLoop(unittest.IsolatedAsyncioTestCase):
