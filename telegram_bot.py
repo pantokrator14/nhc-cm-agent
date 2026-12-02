@@ -654,6 +654,22 @@ class NelHealthCoachBot:
             show_dm_edit=(session.proposal.media_type != "STORIES"),
         )
 
+    def _build_scheduled_keyboard(self, proposal_id: str) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "✏️ Editar pauta programada",
+                        callback_data=f"edit_scheduled:{proposal_id}",
+                    ),
+                    InlineKeyboardButton(
+                        "🛑 Cancelar programación",
+                        callback_data=f"unschedule:{proposal_id}",
+                    ),
+                ]
+            ]
+        )
+
     def _load_dm_learning_context_sync(self) -> str:
         try:
             mem = get_dm_learning_memory(self.settings.state_file_path)
@@ -989,6 +1005,103 @@ class NelHealthCoachBot:
                     file_ids.add(fid)
         return file_ids
 
+    async def _clear_session_reply_markups(self, session: ProposalSession) -> None:
+        if self.application is None or not session.admin_messages:
+            return
+        for cid, mid in session.admin_messages.items():
+            try:
+                await self.application.bot.edit_message_reply_markup(
+                    chat_id=cid,
+                    message_id=mid,
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+
+    async def _cancel_scheduled_jobs_for_file(
+        self,
+        file_id: str,
+        *,
+        exclude_proposal_id: str = "",
+        reason_header: str = "",
+    ) -> int:
+        """Cancel APScheduler jobs and remove `scheduled_sessions` for `file_id` (prevents duplicates)."""
+        target_fid = str(file_id or "").strip()
+        if not target_fid:
+            return 0
+
+        candidate_pids: list[str] = []
+        seen_pids: set[str] = set()
+
+        for pid, sess in list(self.pending_proposals.items()):
+            if pid == exclude_proposal_id:
+                continue
+            if str(sess.file_metadata.get("id", "")).strip() == target_fid and sess.status == "scheduled":
+                seen_pids.add(pid)
+                candidate_pids.append(pid)
+
+        saved_sessions = await asyncio.to_thread(
+            load_scheduled_sessions,
+            self.settings.state_file_path,
+        )
+        for pid, payload in saved_sessions.items():
+            if pid == exclude_proposal_id or pid in seen_pids:
+                continue
+            saved_fid = str((payload.get("file_metadata") or {}).get("id", "")).strip()
+            if saved_fid == target_fid:
+                seen_pids.add(pid)
+                candidate_pids.append(pid)
+
+        for job in list(self.scheduler.get_jobs()):
+            if not job.id.startswith("publish_"):
+                continue
+            pid = job.id[len("publish_"):]
+            if pid == exclude_proposal_id or pid in seen_pids:
+                continue
+            sess = self.pending_proposals.get(pid)
+            if sess is not None and str(sess.file_metadata.get("id", "")).strip() == target_fid:
+                seen_pids.add(pid)
+                candidate_pids.append(pid)
+
+        cancelled_count = 0
+        for pid in candidate_pids:
+            job_id = f"publish_{pid}"
+            try:
+                if self.scheduler.get_job(job_id) is not None:
+                    self.scheduler.remove_job(job_id)
+            except Exception as exc:
+                logger.debug("No se pudo remover job %s del scheduler: %s", job_id, exc)
+
+            await asyncio.to_thread(
+                remove_scheduled_session,
+                pid,
+                self.settings.state_file_path,
+            )
+
+            old_sess = self.pending_proposals.get(pid)
+            if old_sess is not None:
+                old_sess.status = "cancelled"
+                if reason_header and old_sess.admin_messages:
+                    try:
+                        await self._sync_proposal_cards(
+                            old_sess,
+                            header=reason_header,
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        await self._clear_session_reply_markups(old_sess)
+                elif old_sess.admin_messages:
+                    await self._clear_session_reply_markups(old_sess)
+            cancelled_count += 1
+
+        if cancelled_count:
+            logger.info(
+                "Se cancelaron %d programación(es) previa(s) para file_id=%s.",
+                cancelled_count,
+                target_fid,
+            )
+        return cancelled_count
+
     def _build_session_from_guideline(
         self,
         item: UnpublishedGuidelineItem,
@@ -1282,8 +1395,24 @@ class NelHealthCoachBot:
             await self._handle_ig_reply_callback(update, query, action, target_id)
             return
 
-        if action in {"pauta_open", "pauta_edit", "pauta_schedule", "pauta_mark_pub", "pauta_list", "pauta_refresh"}:
-            await self._handle_pauta_callback(query, action, target_id)
+        if action in {
+            "pauta_open",
+            "pauta_edit",
+            "pauta_schedule",
+            "pauta_unschedule",
+            "pauta_mark_pub",
+            "pauta_list",
+            "pauta_refresh",
+        }:
+            await self._handle_pauta_callback(update, query, action, target_id)
+            return
+
+        if action == "edit_scheduled":
+            await self._handle_edit_scheduled_callback(update, query, target_id)
+            return
+
+        if action == "unschedule":
+            await self._handle_unschedule_callback(update, query, target_id)
             return
 
         proposal_id = target_id
@@ -1550,6 +1679,12 @@ class NelHealthCoachBot:
                 previous_dm=session.initial_dm_message,
             )
 
+            await self._cancel_scheduled_jobs_for_file(
+                file_id,
+                exclude_proposal_id=proposal_id,
+                reason_header=f"🔄 Programación anterior reemplazada por edición de {actor}",
+            )
+
             self.scheduler.add_job(
                 self.execute_publication,
                 trigger=DateTrigger(run_date=run_date),
@@ -1567,7 +1702,7 @@ class NelHealthCoachBot:
             await self._sync_proposal_cards(
                 session,
                 header=status_header,
-                reply_markup=None,
+                reply_markup=None if run_immediately else self._build_scheduled_keyboard(proposal_id),
                 fallback_query=query,
             )
             if drive_sync_warnings:
@@ -1576,14 +1711,122 @@ class NelHealthCoachBot:
                     "pero hubo un problema actualizando Drive/Pautas:\n"
                     + "\n".join(drive_sync_warnings)
                 )
-            logger.info(
-                "Propuesta %s (%s -> %s) aprobada. Ejecución programada para %s (inmediata=%s).",
-                proposal_id,
-                original_name,
-                final_name,
-                run_date.isoformat(),
-                run_immediately,
+        logger.info(
+            "Propuesta %s (%s -> %s) aprobada. Ejecución programada para %s (inmediata=%s).",
+            proposal_id,
+            original_name,
+            final_name,
+            run_date.isoformat(),
+            run_immediately,
+        )
+
+    async def _handle_edit_scheduled_callback(
+        self,
+        update: Update,
+        query: Any,
+        proposal_id: str,
+    ) -> None:
+        session = self.pending_proposals.get(proposal_id)
+        if session is None or session.status != "scheduled":
+            await query.edit_message_reply_markup(reply_markup=None)
+            state_txt = html.escape(session.status) if session is not None else "expirada"
+            await self._send_admin_message(
+                f"ℹ️ Esta pauta ya no está en cola programada (estado: <code>{state_txt}</code>). Usa /pautas para revisar pendientes."
             )
+            return
+
+        chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
+        file_name = str(session.file_metadata.get("name", session.file_metadata.get("id", "")))
+        header_label = session.doc_header or session.existing_doc_header
+        edit_session = ProposalSession(
+            proposal_id=uuid.uuid4().hex[:10],
+            month_folder_id=session.month_folder_id,
+            file_metadata=dict(session.file_metadata),
+            guidelines_text=session.guidelines_text,
+            proposal=session.proposal.model_copy(deep=True),
+            status="pending",
+            is_existing_guideline=bool(header_label),
+            existing_doc_header=header_label,
+            doc_header=session.doc_header,
+            technical_note=session.technical_note,
+            location_label=session.location_label,
+            initial_dm_message=session.initial_dm_message,
+            dm_feedback_notes=list(session.dm_feedback_notes),
+        )
+        self.pending_proposals[edit_session.proposal_id] = edit_session
+        self.awaiting_dm_edit_by_chat.pop(chat_id, None)
+        self.awaiting_feedback_proposal_id = edit_session.proposal_id
+        self.awaiting_feedback_by_chat[chat_id] = edit_session.proposal_id
+
+        await self._send_session_card(
+            edit_session,
+            header=f"✏️ Editando pauta programada ({header_label or file_name})",
+            ai_note=(
+                "La programación actual sigue activa hasta que apruebes esta edición; "
+                "al aprobarla se reemplazará automáticamente sin duplicados."
+            ),
+            reply_markup=self._build_session_keyboard(edit_session),
+        )
+        await query.message.reply_text(
+            f"✏️ Escribe qué deseas cambiar de <b>{html.escape(header_label or file_name)}</b> "
+            "(por ejemplo: fecha/hora, orden, activar o quitar Meta Ads, presupuesto/días, caption, hashtags, palabra clave, mensaje DM, TikTok, etc.).\n"
+            "También puedes usar los botones de la tarjeta de arriba.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def _handle_unschedule_callback(
+        self,
+        update: Update,
+        query: Any,
+        proposal_id: str,
+    ) -> None:
+        session = self.pending_proposals.get(proposal_id)
+        if session is None or session.status != "scheduled":
+            await query.edit_message_reply_markup(reply_markup=None)
+            state_txt = html.escape(session.status) if session is not None else "expirada"
+            await self._send_admin_message(
+                f"ℹ️ Esta pauta ya no estaba programada (estado: <code>{state_txt}</code>)."
+            )
+            return
+
+        actor = self._resolve_admin_actor_name(update)
+        file_id = str(session.file_metadata.get("id", ""))
+        file_name = str(session.file_metadata.get("name", file_id))
+        doc_label = session.doc_header or session.existing_doc_header
+
+        await self._cancel_scheduled_jobs_for_file(file_id, exclude_proposal_id="")
+        session.status = "cancelled"
+
+        if file_id:
+            if doc_label or session.is_existing_guideline:
+                await asyncio.to_thread(
+                    mark_file_state,
+                    file_id,
+                    "ALREADY_IN_GUIDELINES",
+                    {"name": file_name, "matched_entry": doc_label or file_name},
+                    self.settings.state_file_path,
+                )
+            else:
+                await asyncio.to_thread(
+                    mark_file_state,
+                    file_id,
+                    "PENDING_APPROVAL",
+                    {"name": file_name, "month_folder_id": session.month_folder_id},
+                    self.settings.state_file_path,
+                )
+
+        await self._sync_proposal_cards(
+            session,
+            header=f"🛑 Programación cancelada por {actor} ({doc_label or file_name}) — Ya no se publicará",
+            reply_markup=None,
+            fallback_query=query,
+        )
+        logger.info(
+            "Programación %s (%s) cancelada manualmente por %s.",
+            proposal_id,
+            file_name,
+            actor,
+        )
 
     def _record_approval_in_drive_sync(
         self,
@@ -1897,6 +2140,7 @@ class NelHealthCoachBot:
         is_video = _is_video_metadata(session.file_metadata)
         proposal = session.proposal
         session.status = "publishing"
+        await self._clear_session_reply_markups(session)
 
         meta_token = await asyncio.to_thread(self._get_effective_meta_token)
         temp_links: list[tuple[str, TempPublicLink]] = []
@@ -2342,10 +2586,17 @@ class NelHealthCoachBot:
 
     async def _handle_pauta_callback(
         self,
+        update: Update,
         query: Any,
         action: str,
         target_id: str,
     ) -> None:
+        chat_id = (
+            update.effective_chat.id
+            if update.effective_chat
+            else self.settings.telegram_admin_chat_id
+        )
+        actor = self._resolve_admin_actor_name(update)
         if action in {"pauta_refresh", "pauta_list"}:
             try:
                 await self._render_pautas_list_and_send()
@@ -2368,24 +2619,34 @@ class NelHealthCoachBot:
                 rows.append(
                     [
                         InlineKeyboardButton(
-                            "✏️ Editar / Mover fecha o Caption",
+                            "✏️ Editar pauta (fecha, Meta Ads, caption, DM...)",
                             callback_data=f"pauta_edit:{target_id}",
                         )
                     ]
                 )
-                sched_label = (
-                    "🚀 Publicar ahora (con esta pauta)"
-                    if item.is_overdue or entry.scheduled_dt is None
-                    else "🚀 Programar en su fecha"
-                )
-                rows.append(
-                    [
-                        InlineKeyboardButton(
-                            sched_label,
-                            callback_data=f"pauta_schedule:{target_id}",
-                        )
-                    ]
-                )
+                if item.has_active_job:
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                "🛑 Cancelar programación",
+                                callback_data=f"pauta_unschedule:{target_id}",
+                            )
+                        ]
+                    )
+                else:
+                    sched_label = (
+                        "🚀 Publicar ahora (con esta pauta)"
+                        if item.is_overdue or entry.scheduled_dt is None
+                        else "🚀 Programar en su fecha"
+                    )
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                sched_label,
+                                callback_data=f"pauta_schedule:{target_id}",
+                            )
+                        ]
+                    )
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -2416,13 +2677,56 @@ class NelHealthCoachBot:
                 guidelines_text=self.cached_pautas_guidelines_text,
             )
             self.pending_proposals[session.proposal_id] = session
+            self.awaiting_dm_edit_by_chat.pop(chat_id, None)
             self.awaiting_feedback_proposal_id = session.proposal_id
+            self.awaiting_feedback_by_chat[chat_id] = session.proposal_id
             file_name = str(item.drive_file.get("name", entry.header))
+            note = (
+                "Esta pauta está actualmente en cola; al aprobar tus cambios se reemplazará la programación anterior sin duplicados."
+                if item.has_active_job
+                else "Escribe cualquier cambio que necesites o usa los botones de la tarjeta."
+            )
+            await self._send_session_card(
+                session,
+                header=f"✏️ Editando {entry.header}",
+                ai_note=note,
+                reply_markup=self._build_session_keyboard(session),
+            )
             await self._send_admin_message(
                 f"✏️ Editando <b>{html.escape(entry.header)}</b> (<code>{html.escape(file_name)}</code>).\n\n"
-                "Escribe qué deseas cambiar (por ejemplo: <i>'Muévelo para hoy a las 19:00, "
-                "actualiza el caption con enfoque en tendencias, cambia el mensaje DM o deja 5 hashtags'</i>)."
+                "Escribe qué deseas cambiar (por ejemplo: <i>'Muévelo para el viernes a las 19:00, "
+                "activa Meta Ads de $5/día por 4 días, actualiza el caption o cambia el mensaje DM'</i>)."
             )
+            return
+
+        if action == "pauta_unschedule":
+            if item.drive_file is None:
+                await self._send_admin_message(
+                    f"⚠️ No hay archivo en Drive vinculado para <b>{html.escape(entry.header)}</b>."
+                )
+                return
+            file_id = str(item.drive_file["id"])
+            file_name = str(item.drive_file.get("name", entry.header))
+            cancelled = await self._cancel_scheduled_jobs_for_file(
+                file_id,
+                reason_header=f"🛑 Programación cancelada por {actor} desde /pautas",
+            )
+            await asyncio.to_thread(
+                mark_file_state,
+                file_id,
+                "ALREADY_IN_GUIDELINES",
+                {"name": file_name, "matched_entry": entry.header},
+                self.settings.state_file_path,
+            )
+            if cancelled:
+                await self._send_admin_message(
+                    f"🛑 Programación cancelada para <b>{html.escape(entry.header)}</b> ({cancelled} job(s) detenido(s)).\n"
+                    "La pauta sigue guardada como pendiente en /pautas para cuando quieras editarla o reprogramarla."
+                )
+            else:
+                await self._send_admin_message(
+                    f"ℹ️ <b>{html.escape(entry.header)}</b> ya no tenía envíos activos en cola."
+                )
             return
 
         if action == "pauta_schedule":
@@ -2447,6 +2751,11 @@ class NelHealthCoachBot:
 
             file_id = str(item.drive_file["id"])
             file_name = str(item.drive_file.get("name", entry.header))
+            await self._cancel_scheduled_jobs_for_file(
+                file_id,
+                exclude_proposal_id=session.proposal_id,
+                reason_header=f"🔄 Programación anterior reemplazada desde /pautas por {actor}",
+            )
             await asyncio.to_thread(
                 mark_file_state,
                 file_id,
@@ -2471,15 +2780,14 @@ class NelHealthCoachBot:
                 replace_existing=True,
                 misfire_grace_time=3600,
             )
-            await self._send_admin_message(
-                text=self._format_session_html(
-                    session,
-                    header=(
-                        f"🚀 Publicando ahora ({entry.header})"
-                        if run_immediately
-                        else f"✅ Programado ({entry.header}) para {scheduled_dt.isoformat()}"
-                    ),
-                )
+            await self._send_session_card(
+                session,
+                header=(
+                    f"🚀 Publicando ahora ({entry.header})"
+                    if run_immediately
+                    else f"✅ Programado ({entry.header}) para {scheduled_dt.isoformat()}"
+                ),
+                reply_markup=None if run_immediately else self._build_scheduled_keyboard(session.proposal_id),
             )
             return
 

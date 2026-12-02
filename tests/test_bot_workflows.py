@@ -728,5 +728,280 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msgs[0]["sender_username"], "maria")
 
 
+class TestScheduledPostEditAndUnschedule(unittest.IsolatedAsyncioTestCase):
+    async def test_approved_card_can_be_edited_and_replaces_old_job_without_duplicates(self) -> None:
+        from drive_service import load_scheduled_sessions, load_state
+        from gemini_agent import PostProposal, RevisionResult
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            mock_tg_bot.edit_message_reply_markup = AsyncMock()
+            future_dt1 = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+            future_dt2 = (datetime.now(timezone.utc) + timedelta(days=4)).replace(microsecond=0)
+
+            prop = PostProposal(
+                content_summary="Video de prueba",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Metabolismo activo",
+                hook_title="Gancho inicial",
+                caption="Texto corto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#Salud #Metabolismo #Habitos #Energia #NelHealthCoach",
+                trend_alignment="Tendencia",
+                media_type="REELS",
+                scheduled_time=future_dt1.isoformat(),
+                schedule_reasoning="Horario óptimo",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=True,
+                keyword="ENERGIA",
+                target_link="https://nelhealthcoach.com",
+                dm_message="¡Hola! 💚\n\nhttps://nelhealthcoach.com",
+                public_reply_text="¡Te escribí al DM! 💚",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto TikTok",
+            )
+            sess = ProposalSession(
+                proposal_id="sched_orig_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "drive_file_1", "name": "video.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=prop,
+                status="pending",
+                admin_messages={1001: 500},
+            )
+            bot_ctrl.pending_proposals["sched_orig_1"] = sess
+
+            query_approve = MagicMock()
+            query_approve.data = "approve:sched_orig_1"
+            query_approve.answer = AsyncMock()
+            query_approve.edit_message_text = AsyncMock()
+            query_approve.message = MagicMock()
+            query_approve.message.reply_text = AsyncMock()
+            upd_approve = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="julio", full_name="Julio"),
+                callback_query=query_approve,
+            )
+
+            with patch.object(
+                bot_ctrl,
+                "_record_approval_in_drive_sync",
+                return_value=("1. Metabolismo activo", "01. Metabolismo activo.mp4"),
+            ):
+                await bot_ctrl.handle_callback(upd_approve, SimpleNamespace())
+
+            self.assertEqual(sess.status, "scheduled")
+            self.assertIsNotNone(bot_ctrl.scheduler.get_job("publish_sched_orig_1"))
+            self.assertIn("sched_orig_1", load_scheduled_sessions(bot_ctrl.settings.state_file_path))
+
+            # Approved card keeps edit_scheduled and unschedule buttons
+            edit_calls = [c for c in mock_tg_bot.edit_message_text.call_args_list if c.kwargs.get("reply_markup") is not None]
+            self.assertTrue(edit_calls)
+            approved_markup = edit_calls[-1].kwargs["reply_markup"]
+            cb_list = [btn.callback_data for row in approved_markup.inline_keyboard for btn in row]
+            self.assertIn("edit_scheduled:sched_orig_1", cb_list)
+            self.assertIn("unschedule:sched_orig_1", cb_list)
+
+            # Admin taps "✏️ Editar pauta programada"
+            query_edit_sched = MagicMock()
+            query_edit_sched.data = "edit_scheduled:sched_orig_1"
+            query_edit_sched.answer = AsyncMock()
+            query_edit_sched.edit_message_reply_markup = AsyncMock()
+            query_edit_sched.message = MagicMock()
+            query_edit_sched.message.reply_text = AsyncMock()
+            upd_edit_sched = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="julio", full_name="Julio"),
+                callback_query=query_edit_sched,
+            )
+            await bot_ctrl.handle_callback(upd_edit_sched, SimpleNamespace())
+
+            new_pid = bot_ctrl.awaiting_feedback_by_chat.get(1001)
+            self.assertIsNotNone(new_pid)
+            self.assertNotEqual(new_pid, "sched_orig_1")
+
+            # Admin requests changing date and activating Meta Ads
+            revised_prop = prop.model_copy(
+                update={
+                    "scheduled_time": future_dt2.isoformat(),
+                    "promote_in_ads": True,
+                    "ads_daily_budget_usd": 5.0,
+                    "ads_duration_days": 4,
+                    "ads_recommendation": "SÍ ($5.00/día × 4 días)",
+                }
+            )
+            rev_result = RevisionResult(
+                ai_assessment="ACCEPTED",
+                reasoning_message="Fecha movida y Meta Ads activado.",
+                proposal=revised_prop,
+            )
+            msg_edit = MagicMock()
+            msg_edit.text = "Muévelo al día 4 y activa Meta Ads de $5/día por 4 días"
+            msg_edit.reply_text = AsyncMock()
+            upd_text = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="julio", full_name="Julio"),
+                effective_message=msg_edit,
+            )
+            with patch("telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS ==="), patch(
+                "telegram_bot.revise_post_proposal",
+                return_value=rev_result,
+            ):
+                await bot_ctrl.handle_admin_text(upd_text, SimpleNamespace())
+
+            # Approve the edited session -> must cancel old job and replace cleanly
+            query_reapprove = MagicMock()
+            query_reapprove.data = f"approve:{new_pid}"
+            query_reapprove.answer = AsyncMock()
+            query_reapprove.edit_message_text = AsyncMock()
+            query_reapprove.message = MagicMock()
+            query_reapprove.message.reply_text = AsyncMock()
+            upd_reapprove = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="julio", full_name="Julio"),
+                callback_query=query_reapprove,
+            )
+            with patch.object(
+                bot_ctrl,
+                "_record_approval_in_drive_sync",
+                return_value=("1. Metabolismo activo", "01. Metabolismo activo.mp4"),
+            ):
+                await bot_ctrl.handle_callback(upd_reapprove, SimpleNamespace())
+
+            self.assertEqual(sess.status, "cancelled")
+            self.assertIsNone(bot_ctrl.scheduler.get_job("publish_sched_orig_1"))
+            self.assertIsNotNone(bot_ctrl.scheduler.get_job(f"publish_{new_pid}"))
+            saved = load_scheduled_sessions(bot_ctrl.settings.state_file_path)
+            self.assertNotIn("sched_orig_1", saved)
+            self.assertIn(new_pid, saved)
+            self.assertTrue(saved[new_pid]["proposal"]["promote_in_ads"])
+
+            # Now unschedule the new job via unschedule button
+            query_unsched = MagicMock()
+            query_unsched.data = f"unschedule:{new_pid}"
+            query_unsched.answer = AsyncMock()
+            query_unsched.edit_message_reply_markup = AsyncMock()
+            query_unsched.edit_message_text = AsyncMock()
+            upd_unsched = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="julio", full_name="Julio"),
+                callback_query=query_unsched,
+            )
+            await bot_ctrl.handle_callback(upd_unsched, SimpleNamespace())
+
+            self.assertEqual(bot_ctrl.pending_proposals[new_pid].status, "cancelled")
+            self.assertIsNone(bot_ctrl.scheduler.get_job(f"publish_{new_pid}"))
+            self.assertEqual(load_scheduled_sessions(bot_ctrl.settings.state_file_path), {})
+            st = load_state(bot_ctrl.settings.state_file_path)
+            self.assertEqual(st["files"]["drive_file_1"]["status"], "ALREADY_IN_GUIDELINES")
+
+    async def test_pauta_unschedule_cancels_active_job_and_keeps_pauta_pending(self) -> None:
+        from apscheduler.triggers.date import DateTrigger
+        from drive_service import GuidelineEntry, UnpublishedGuidelineItem, load_scheduled_sessions, load_state, save_scheduled_session
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            mock_tg_bot.edit_message_reply_markup = AsyncMock()
+            future_dt = (datetime.now(timezone.utc) + timedelta(days=3)).replace(microsecond=0)
+
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Sueño",
+                hook_title="Gancho",
+                caption="Texto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#Sueno #Habitos #Salud #Energia #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=future_dt.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="TikTok",
+            )
+            sess = ProposalSession(
+                proposal_id="job_pauta_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "f_pauta_1", "name": "02. Sueno.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=prop,
+                status="scheduled",
+                doc_header="2. Sueño",
+            )
+            bot_ctrl.pending_proposals["job_pauta_1"] = sess
+            save_scheduled_session("job_pauta_1", bot_ctrl._serialize_session(sess), bot_ctrl.settings.state_file_path)
+            bot_ctrl.scheduler.add_job(
+                bot_ctrl.execute_publication,
+                trigger=DateTrigger(run_date=future_dt),
+                args=["job_pauta_1"],
+                id="publish_job_pauta_1",
+            )
+
+            entry = GuidelineEntry(
+                header="2. Sueño",
+                raw_block="",
+                post_category="MAIN",
+                short_title="Sueño",
+                fecha_raw="05/12/2026",
+                horario_raw="19:00",
+                scheduled_dt=future_dt,
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_raw="Orgánico",
+                hook_title="Gancho",
+                caption="Texto",
+                hashtags="#Sueno",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                is_marked_published=False,
+            )
+            bot_ctrl.cached_unpublished_pautas["p0"] = UnpublishedGuidelineItem(
+                entry=entry,
+                drive_file={"id": "f_pauta_1", "name": "02. Sueno.mp4", "mimeType": "video/mp4"},
+                local_status="APPROVED",
+                is_overdue=False,
+                has_active_job=True,
+            )
+
+            query = MagicMock()
+            query.data = "pauta_unschedule:p0"
+            query.answer = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                callback_query=query,
+            )
+            await bot_ctrl.handle_callback(upd, SimpleNamespace())
+
+            self.assertIsNone(bot_ctrl.scheduler.get_job("publish_job_pauta_1"))
+            self.assertEqual(load_scheduled_sessions(bot_ctrl.settings.state_file_path), {})
+            self.assertEqual(load_state(bot_ctrl.settings.state_file_path)["files"]["f_pauta_1"]["status"], "ALREADY_IN_GUIDELINES")
+
+
 if __name__ == "__main__":
     unittest.main()
