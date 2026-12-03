@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ADS_COUNTRIES = ["US", "MX", "CO", "ES", "AR", "CL", "DO", "VE"]
 DEFAULT_SAVED_AUDIENCE_NAME = "mujeres"
+DEFAULT_IG_POSITIONS = ("stream", "reels", "story")
+DEPRECATED_IG_POSITIONS = {"explore", "explore_home"}
 
 
 class MetaAdsError(RuntimeError):
@@ -114,13 +116,27 @@ async def _check_boost_eligibility(
         )
 
 
+def _clean_instagram_positions(raw_positions: Any) -> list[str]:
+    """Filter out deprecated IG placements (e.g. `explore` in v21+) and return valid defaults."""
+    if isinstance(raw_positions, (list, tuple)):
+        cleaned = [
+            str(pos).strip().lower()
+            for pos in raw_positions
+            if str(pos).strip().lower() not in DEPRECATED_IG_POSITIONS
+            and str(pos).strip()
+        ]
+        if cleaned:
+            return cleaned
+    return list(DEFAULT_IG_POSITIONS)
+
+
 def _default_fallback_targeting() -> dict[str, Any]:
     return {
         "geo_locations": {"countries": DEFAULT_ADS_COUNTRIES},
         "age_min": 25,
         "age_max": 54,
         "publisher_platforms": ["instagram"],
-        "instagram_positions": ["stream", "reels", "story", "explore"],
+        "instagram_positions": list(DEFAULT_IG_POSITIONS),
         "targeting_automation": {"advantage_audience": 0},
     }
 
@@ -188,20 +204,29 @@ def _sanitize_saved_targeting(raw_targeting: dict[str, Any]) -> dict[str, Any]:
         targeting.pop(drop_key, None)
 
     targeting["publisher_platforms"] = ["instagram"]
-    targeting.setdefault("instagram_positions", ["stream", "reels", "story", "explore"])
+    targeting["instagram_positions"] = _clean_instagram_positions(
+        targeting.get("instagram_positions")
+    )
     # Explicit age_max < 65 or saved demographic specs require advantage_audience=0 in v21+
     targeting["targeting_automation"] = {"advantage_audience": 0}
     return targeting
 
 
-def _minimal_ig_targeting_from(raw_targeting: dict[str, Any]) -> dict[str, Any]:
+def _minimal_ig_targeting_from(
+    raw_targeting: dict[str, Any],
+    *,
+    include_positions: bool = True,
+) -> dict[str, Any]:
     """Build a minimal v21-safe IG targeting dict preserving core demographic keys."""
     minimal: dict[str, Any] = {
         "geo_locations": raw_targeting.get("geo_locations") or {"countries": DEFAULT_ADS_COUNTRIES},
         "publisher_platforms": ["instagram"],
-        "instagram_positions": ["stream", "reels", "story", "explore"],
         "targeting_automation": {"advantage_audience": 0},
     }
+    if include_positions:
+        minimal["instagram_positions"] = _clean_instagram_positions(
+            raw_targeting.get("instagram_positions")
+        )
     for key in ("genders", "age_min", "age_max", "locales"):
         if key in raw_targeting and raw_targeting[key] is not None:
             minimal[key] = raw_targeting[key]
@@ -383,6 +408,18 @@ async def promote_instagram_post(
                     f"{GRAPH_API_BASE_URL}/{normalized_act}/adsets",
                     data=retry_payload,
                 )
+        if adset_resp.is_error:
+            retry_err = _extract_meta_error(adset_resp)
+            no_pos_targeting = _minimal_ig_targeting_from(targeting, include_positions=False)
+            logger.warning(
+                "Meta rechazó AdSet con posiciones IG (%s); reintentando sin instagram_positions explícito.",
+                retry_err,
+            )
+            retry_payload_no_pos = {**adset_payload, "targeting": json.dumps(no_pos_targeting)}
+            adset_resp = await client.post(
+                f"{GRAPH_API_BASE_URL}/{normalized_act}/adsets",
+                data=retry_payload_no_pos,
+            )
         if adset_resp.is_error:
             err_msg = _extract_meta_error(adset_resp)
             await _cleanup_empty_campaign(client, campaign_id, access_token)

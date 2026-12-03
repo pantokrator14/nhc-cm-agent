@@ -21,7 +21,7 @@ from config import DEFAULT_WEBSITE_URL, resolve_timezone
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 MAX_INSTAGRAM_HASHTAGS = 5
 TRENDS_CACHE_TTL_SECONDS = 6 * 3600
 MANDATORY_CAPTION_CLOSING = "Recuerda, tu comida, tu mejor medicina."

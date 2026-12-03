@@ -627,9 +627,31 @@ class TestMetricsArgsAndDmPolling(unittest.IsolatedAsyncioTestCase):
         first_targeting = json.loads(adset_posts[0]["targeting"])
         self.assertNotIn("targeting_optimization", first_targeting)
         self.assertEqual(first_targeting["targeting_automation"], {"advantage_audience": 0})
+        self.assertNotIn("explore", first_targeting.get("instagram_positions", []))
         retry_targeting = json.loads(adset_posts[1]["targeting"])
         self.assertNotIn("flexible_spec", retry_targeting)
         self.assertEqual(retry_targeting["genders"], [2])
+        self.assertNotIn("explore", retry_targeting.get("instagram_positions", []))
+
+    def test_sanitize_saved_targeting_strips_deprecated_explore_placements(self) -> None:
+        from meta_ads_service import _default_fallback_targeting, _minimal_ig_targeting_from, _sanitize_saved_targeting
+
+        sanitized = _sanitize_saved_targeting(
+            {
+                "geo_locations": {"countries": ["US"]},
+                "instagram_positions": ["stream", "explore", "explore_home", "reels", "story"],
+            }
+        )
+        self.assertEqual(sanitized["instagram_positions"], ["stream", "reels", "story"])
+        self.assertNotIn("explore", _default_fallback_targeting()["instagram_positions"])
+        self.assertEqual(
+            _minimal_ig_targeting_from(sanitized)["instagram_positions"],
+            ["stream", "reels", "story"],
+        )
+        self.assertNotIn(
+            "instagram_positions",
+            _minimal_ig_targeting_from(sanitized, include_positions=False),
+        )
 
     async def test_fetch_dm_messages_resolves_linked_page_and_skips_answered_threads(self) -> None:
         from meta_publisher import fetch_instagram_dm_messages_with_status
