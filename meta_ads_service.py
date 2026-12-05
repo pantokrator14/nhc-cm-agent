@@ -14,7 +14,10 @@ from meta_publisher import GRAPH_API_BASE_URL, _extract_meta_error
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ADS_COUNTRIES = ["US", "MX", "CO", "ES", "AR", "CL", "DO", "VE"]
+DEFAULT_ADS_COUNTRIES = [
+    "US", "CA", "PR", "ES", "GB", "DE", "FR", "IT", "PT",
+    "MX", "PA", "CR", "CL", "UY",
+]
 DEFAULT_SAVED_AUDIENCE_NAME = "mujeres"
 DEFAULT_IG_POSITIONS = ("stream", "reels", "story")
 DEPRECATED_IG_POSITIONS = {"explore", "explore_home"}
