@@ -1125,3 +1125,94 @@ async def fetch_recent_instagram_dm_messages(
         since_minutes=since_minutes,
     )
     return messages
+
+
+async def fetch_media_comments_for_polling(
+    media_ids: list[str],
+    ig_user_id: str,
+    access_token: str,
+    *,
+    since_hours: int = 72,
+    per_media_limit: int = 50,
+) -> list[dict[str, str]]:
+    """Poll `/{media_id}/comments` as a resilient fallback when Meta comment webhooks don't arrive."""
+    unique_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for mid in media_ids:
+        clean = str(mid or "").strip()
+        if clean and clean not in seen_ids:
+            seen_ids.add(clean)
+            unique_ids.append(clean)
+    if not unique_ids:
+        return []
+
+    cutoff_utc = datetime.now(timezone.utc) - timedelta(hours=max(1, int(since_hours)))
+    collected: list[dict[str, str]] = []
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+            for media_id in unique_ids:
+                resp = await client.get(
+                    f"{GRAPH_API_BASE_URL}/{media_id}/comments",
+                    params={
+                        "fields": "id,text,timestamp,from,username,replies{id,from,username}",
+                        "limit": min(max(int(per_media_limit), 1), 100),
+                        "access_token": access_token,
+                    },
+                )
+                if resp.is_error:
+                    err_text = _extract_meta_error(resp)
+                    if "subcode=33" in err_text or "does not exist" in err_text.lower():
+                        logger.debug("Publicación IG %s ya no existe; se omite polling de comentarios.", media_id)
+                    else:
+                        logger.warning(
+                            "No se pudieron consultar comentarios de media_id=%s: %s",
+                            media_id,
+                            err_text,
+                        )
+                    continue
+
+                raw_comments = resp.json().get("data") or []
+                for comment in raw_comments:
+                    if not isinstance(comment, dict):
+                        continue
+                    cid = str(comment.get("id", "")).strip()
+                    text = str(comment.get("text", "") or "").strip()
+                    if not cid or not text:
+                        continue
+
+                    from_obj = comment.get("from") if isinstance(comment.get("from"), dict) else {}
+                    from_id = str(from_obj.get("id", "")).strip()
+                    username = str(comment.get("username") or from_obj.get("username") or "").strip()
+                    if from_id and from_id == str(ig_user_id):
+                        continue
+
+                    ts_raw = str(comment.get("timestamp", "")).strip()
+                    ts_dt = _parse_meta_timestamp(ts_raw) if ts_raw else None
+                    if ts_dt is not None and ts_dt < cutoff_utc:
+                        continue
+
+                    replies = ((comment.get("replies") or {}).get("data") or [])
+                    already_replied_by_us = any(
+                        isinstance(rep, dict)
+                        and str(((rep.get("from") or {}).get("id", ""))).strip() == str(ig_user_id)
+                        for rep in replies
+                    )
+                    if already_replied_by_us:
+                        continue
+
+                    collected.append(
+                        {
+                            "comment_id": cid,
+                            "media_id": media_id,
+                            "text": text,
+                            "username": username,
+                            "from_id": from_id,
+                            "timestamp": ts_raw,
+                        }
+                    )
+    except Exception as exc:
+        logger.warning("Error consultando comentarios recientes de IG: %s", exc)
+
+    collected.sort(key=lambda item: item.get("timestamp", ""))
+    return collected

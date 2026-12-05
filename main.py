@@ -224,12 +224,16 @@ async def run_monthly_drive_review(
                 month_folder_id,
                 settings.google_application_credentials,
             )
+            await bot_controller.sync_manual_guideline_changes(
+                month_folder_id=month_folder_id,
+                guidelines_text=guidelines_text,
+            )
             await bot_controller.notify_overdue_pautas_if_needed(
                 month_folder_id=month_folder_id,
                 guidelines_text=guidelines_text,
             )
         except Exception as exc:
-            logger.debug("No se pudieron revisar pautas atrasadas al inicio del ciclo: %s", exc)
+            logger.debug("No se pudieron revisar pautas atrasadas o cambios manuales al inicio del ciclo: %s", exc)
 
         try:
             await bot_controller.sync_and_notify_resources()
@@ -458,6 +462,12 @@ async def run_agent(settings: Settings) -> None:
             except Exception as dm_exc:
                 logger.warning("Error en polling de respaldo para DMs/Solicitudes IG: %s", dm_exc)
 
+        async def scheduled_ig_comment_poll() -> None:
+            try:
+                await bot_controller.poll_instagram_comments()
+            except Exception as cmt_exc:
+                logger.warning("Error en polling de respaldo para comentarios IG: %s", cmt_exc)
+
         scheduler.add_job(
             scheduled_review,
             trigger=IntervalTrigger(minutes=DRIVE_POLL_INTERVAL_MINUTES),
@@ -491,8 +501,16 @@ async def run_agent(settings: Settings) -> None:
             next_run_time=datetime.now(settings.tzinfo) + timedelta(seconds=20),
             max_instances=1,
         )
+        scheduler.add_job(
+            scheduled_ig_comment_poll,
+            trigger=IntervalTrigger(minutes=2),
+            id="ig_comment_poll_job",
+            replace_existing=True,
+            next_run_time=datetime.now(settings.tzinfo) + timedelta(seconds=10),
+            max_instances=1,
+        )
         logger.info(
-            "APScheduler iniciado (zona horaria %s): escaneo de Drive cada %d min + respaldo DMs cada 3 min + informe semanal domingos 20:00 + chequeo diario de META_ACCESS_TOKEN.",
+            "APScheduler iniciado (zona horaria %s): escaneo de Drive cada %d min + respaldo comentarios IG cada 2 min + respaldo DMs cada 3 min + informe semanal domingos 20:00 + chequeo diario de META_ACCESS_TOKEN.",
             settings.timezone_name,
             DRIVE_POLL_INTERVAL_MINUTES,
         )
@@ -504,6 +522,8 @@ async def run_agent(settings: Settings) -> None:
                     BotCommand("recursos", "Ver y escanear Guías PDF y recursos en Drive"),
                     BotCommand("mensajes", "Revisar DMs y solicitudes de mensajes en Instagram"),
                     BotCommand("pautas", "Listar pautas del documento aún sin publicar"),
+                    BotCommand("republicar", "Reabrir una publicación para subir video nuevo y reprogramar"),
+                    BotCommand("cancelar", "Cancelar publicaciones programadas o propuestas pendientes"),
                     BotCommand("calendario", "Ver agenda editorial de los próximos 14 días"),
                     BotCommand("sugerencias", "Analizar tendencias y sugerir nuevas ideas virales"),
                     BotCommand("guion", "Generar guion listo para grabar y guardarlo en Drive"),
@@ -524,7 +544,7 @@ async def run_agent(settings: Settings) -> None:
                     "• Monitoreo diario preventivo de META_ACCESS_TOKEN activado\n"
                     "• Informe semanal de métricas: Domingos 20:00 hrs\n"
                     f"• Webhook IG en puerto {settings.webhook_port}\n"
-                    "Comandos: /check | /recursos | /mensajes | /pautas | /calendario | /sugerencias | /guion | /metricas | /token | /id | /status"
+                    "Comandos: /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /token | /id | /status"
                 ),
                 parse_mode=ParseMode.HTML,
             )

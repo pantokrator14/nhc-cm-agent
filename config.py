@@ -62,6 +62,8 @@ class Settings:
     telegram_extra_admin_chat_ids: tuple[int, ...] = ()
     meta_ad_account_id: str = ""
     meta_saved_audience_name: str = DEFAULT_META_SAVED_AUDIENCE_NAME
+    meta_ads_beneficiary: str = ""
+    meta_ads_payor: str = ""
     meta_app_id: str = ""
     meta_app_secret: str = ""
     meta_location_id_us: str = ""
@@ -162,6 +164,8 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         os.getenv("META_SAVED_AUDIENCE_NAME", DEFAULT_META_SAVED_AUDIENCE_NAME).strip()
         or DEFAULT_META_SAVED_AUDIENCE_NAME
     )
+    meta_ads_beneficiary = os.getenv("META_ADS_BENEFICIARY", "").strip()
+    meta_ads_payor = os.getenv("META_ADS_PAYOR", "").strip()
     meta_app_id = os.getenv("META_APP_ID", "").strip()
     meta_app_secret = os.getenv("META_APP_SECRET", "").strip()
     meta_location_id_us = os.getenv("META_LOCATION_ID_US", "").strip()
@@ -266,6 +270,8 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         ig_user_id=ig_user_id,
         meta_ad_account_id=meta_ad_account_id,
         meta_saved_audience_name=meta_saved_audience_name,
+        meta_ads_beneficiary=meta_ads_beneficiary,
+        meta_ads_payor=meta_ads_payor,
         meta_app_id=meta_app_id,
         meta_app_secret=meta_app_secret,
         meta_location_id_us=meta_location_id_us,

@@ -40,23 +40,29 @@ from drive_service import (
     GoogleOAuthStatus,
     TempPublicLink,
     UnpublishedGuidelineItem,
+    _normalize_match_text,
+    _strip_published_marker,
     append_entry_to_monthly_doc,
     append_or_create_scripts_doc,
     check_google_oauth_token_health,
+    clear_drive_file_published,
     clear_meta_auth_state,
     collect_previous_weekly_reports,
     compute_month_week_info,
     compute_next_numbering_and_filename,
     create_or_update_google_doc,
+    diff_guideline_snapshots,
     download_drive_file_to_temp,
     ensure_current_month_folder,
     ensure_statistics_week_folder,
     find_unpublished_guidelines,
     format_dm_learning_context,
     format_guideline_entry_lines,
+    format_manual_guideline_changes_context,
     format_resources_catalog_context,
     get_dm_learning_memory,
     get_effective_meta_token,
+    get_guideline_month_snapshot,
     get_guidelines_text,
     get_monthly_doc_metadata,
     get_monthly_guidelines,
@@ -64,27 +70,36 @@ from drive_service import (
     get_performance_memory,
     get_resources_catalog,
     get_scheduled_times_from_state,
+    guideline_entry_snapshot,
     is_comment_processed,
     is_last_weekly_report_of_month,
     list_month_media_files,
     load_scheduled_sessions,
+    load_state,
     mark_comment_processed,
     mark_drive_file_published,
     mark_entry_published_in_monthly_doc,
     mark_file_state,
     mark_guideline_header_published,
+    mark_guideline_snapshot_published,
     parse_guidelines_entries,
     record_dm_learning_example,
+    record_manual_guideline_change,
     remove_scheduled_session,
     rename_drive_file,
     resolve_metrics_reference_dt,
     revoke_public_permission,
+    save_guideline_month_snapshot,
     save_performance_memory,
     save_scheduled_session,
     set_temp_public_link,
     sync_resources_folder,
+    unmark_entry_published_in_monthly_doc,
+    unmark_guideline_header_published,
+    unmark_guideline_snapshot_published,
     update_entry_in_monthly_doc,
     update_resource_summary,
+    upsert_guideline_entry_snapshot,
 )
 from gemini_agent import (
     MAX_INSTAGRAM_HASHTAGS,
@@ -107,6 +122,7 @@ from gemini_agent import (
     revise_post_proposal,
     summarize_uploaded_resource,
 )
+from instagram_webhook import _process_comment_event
 from meta_ads_service import (
     MetaAdsError,
     fetch_meta_ads_weekly_insights,
@@ -121,6 +137,7 @@ from meta_publisher import (
     fetch_instagram_media_context,
     fetch_instagram_user_profile,
     fetch_instagram_weekly_metrics,
+    fetch_media_comments_for_polling,
     fetch_recent_instagram_media,
     publish_carousel_to_instagram,
     publish_to_instagram,
@@ -517,6 +534,7 @@ class NelHealthCoachBot:
         self.cached_unpublished_pautas: dict[str, UnpublishedGuidelineItem] = {}
         self.cached_pautas_month_folder_id: str = ""
         self.cached_pautas_guidelines_text: str = ""
+        self.cached_reopen_candidates: dict[str, dict[str, Any]] = {}
         self.notified_overdue_by_day: dict[str, set[str]] = {}
         self.cached_trend_ideas: list[TrendPostIdea] = []
         self.pending_ig_interactions: dict[str, IgInteractionSession] = {}
@@ -1018,6 +1036,17 @@ class NelHealthCoachBot:
             except Exception:
                 pass
 
+    def _remove_scheduler_job(self, job_id: str) -> bool:
+        """Remove all scheduler jobs matching `job_id` (handles unstarted APScheduler pending lists)."""
+        removed = False
+        try:
+            while self.scheduler.get_job(job_id) is not None:
+                self.scheduler.remove_job(job_id)
+                removed = True
+        except Exception as exc:
+            logger.debug("No se pudo remover job %s del scheduler: %s", job_id, exc)
+        return removed
+
     async def _cancel_scheduled_jobs_for_file(
         self,
         file_id: str,
@@ -1065,12 +1094,7 @@ class NelHealthCoachBot:
 
         cancelled_count = 0
         for pid in candidate_pids:
-            job_id = f"publish_{pid}"
-            try:
-                if self.scheduler.get_job(job_id) is not None:
-                    self.scheduler.remove_job(job_id)
-            except Exception as exc:
-                logger.debug("No se pudo remover job %s del scheduler: %s", job_id, exc)
+            self._remove_scheduler_job(f"publish_{pid}")
 
             await asyncio.to_thread(
                 remove_scheduled_session,
@@ -1213,6 +1237,23 @@ class NelHealthCoachBot:
             perf_memory = ""
         dm_learning_ctx = await asyncio.to_thread(self._load_dm_learning_context_sync)
         resources_ctx = await asyncio.to_thread(self._load_resources_context_sync)
+        manual_changes_ctx = await asyncio.to_thread(
+            format_manual_guideline_changes_context,
+            month_folder_id,
+            6,
+            self.settings.state_file_path,
+        )
+        guidelines_for_ai = (
+            f"{guidelines_text.rstrip()}\n\n{manual_changes_ctx}"
+            if manual_changes_ctx
+            else guidelines_text
+        )
+        manual_ai_note = (
+            "📝 Nota: Se detectaron cambios manuales recientes en el Doc Pautas; "
+            "esta propuesta ya los toma en cuenta en los registros."
+            if manual_changes_ctx
+            else ""
+        )
 
         for file_meta in pending_files:
             file_id = file_meta["id"]
@@ -1287,7 +1328,7 @@ class NelHealthCoachBot:
 
                 proposal = await asyncio.to_thread(
                     generate_post_proposal,
-                    guidelines_text,
+                    guidelines_for_ai,
                     file_meta,
                     self._get_reference_now(),
                     self.settings.gemini_api_key,
@@ -1326,6 +1367,7 @@ class NelHealthCoachBot:
 
                 await self._send_session_card(
                     session,
+                    ai_note=manual_ai_note,
                     reply_markup=self._build_session_keyboard(session),
                 )
                 self.pending_proposals[proposal_id] = session
@@ -1415,6 +1457,14 @@ class NelHealthCoachBot:
             await self._handle_unschedule_callback(update, query, target_id)
             return
 
+        if action == "cancel_all":
+            await self._handle_cancel_all_callback(update, query, target_id)
+            return
+
+        if action == "reopen_pub":
+            await self._handle_republish_callback(update, query, target_id)
+            return
+
         proposal_id = target_id
         session = self.pending_proposals.get(proposal_id)
         if session is None:
@@ -1449,39 +1499,11 @@ class NelHealthCoachBot:
             return
 
         if action == "discard":
-            session.status = "discarded"
-            if self.awaiting_feedback_proposal_id == proposal_id:
-                self.awaiting_feedback_proposal_id = None
-            for k_cid in [k for k, v in self.awaiting_feedback_by_chat.items() if v == proposal_id]:
-                self.awaiting_feedback_by_chat.pop(k_cid, None)
-            for k_cid in [k for k, v in self.awaiting_dm_edit_by_chat.items() if v == proposal_id]:
-                self.awaiting_dm_edit_by_chat.pop(k_cid, None)
-
-            if not session.is_existing_guideline and session.file_metadata.get("id"):
-                await asyncio.to_thread(
-                    mark_file_state,
-                    session.file_metadata["id"],
-                    "DISCARDED",
-                    {"name": file_name},
-                    self.settings.state_file_path,
-                )
-            await asyncio.to_thread(
-                remove_scheduled_session,
-                proposal_id,
-                self.settings.state_file_path,
-            )
-            cancel_header = (
-                f"❌ Edición cancelada por {actor} ({session.existing_doc_header})"
-                if session.is_existing_guideline
-                else f"❌ Propuesta descartada por {actor}"
-            )
-            await self._sync_proposal_cards(
+            await self._discard_pending_session(
                 session,
-                header=cancel_header,
-                reply_markup=None,
+                actor=actor,
                 fallback_query=query,
             )
-            logger.info("Propuesta %s (%s) descartada/cancelada por %s.", proposal_id, file_name, actor)
             return
 
         if action == "edit":
@@ -1774,6 +1796,212 @@ class NelHealthCoachBot:
             parse_mode=ParseMode.HTML,
         )
 
+    async def _discard_pending_session(
+        self,
+        session: ProposalSession,
+        *,
+        actor: str,
+        fallback_query: Any | None = None,
+    ) -> None:
+        """Discard a pending proposal session, clear awaiting prompts, and update cards."""
+        proposal_id = session.proposal_id
+        file_name = str(session.file_metadata.get("name", session.file_metadata.get("id", proposal_id)))
+        session.status = "discarded"
+        if self.awaiting_feedback_proposal_id == proposal_id:
+            self.awaiting_feedback_proposal_id = None
+        for k_cid in [k for k, v in self.awaiting_feedback_by_chat.items() if v == proposal_id]:
+            self.awaiting_feedback_by_chat.pop(k_cid, None)
+        for k_cid in [k for k, v in self.awaiting_dm_edit_by_chat.items() if v == proposal_id]:
+            self.awaiting_dm_edit_by_chat.pop(k_cid, None)
+
+        if not session.is_existing_guideline and session.file_metadata.get("id"):
+            await asyncio.to_thread(
+                mark_file_state,
+                session.file_metadata["id"],
+                "DISCARDED",
+                {"name": file_name},
+                self.settings.state_file_path,
+            )
+        await asyncio.to_thread(
+            remove_scheduled_session,
+            proposal_id,
+            self.settings.state_file_path,
+        )
+        cancel_header = (
+            f"❌ Edición cancelada por {actor} ({session.existing_doc_header})"
+            if session.is_existing_guideline
+            else f"❌ Propuesta descartada por {actor}"
+        )
+        if session.admin_messages or fallback_query is not None:
+            await self._sync_proposal_cards(
+                session,
+                header=cancel_header,
+                reply_markup=None,
+                fallback_query=fallback_query,
+            )
+        logger.info("Propuesta %s (%s) descartada/cancelada por %s.", proposal_id, file_name, actor)
+
+    async def _unschedule_session(
+        self,
+        proposal_id: str,
+        *,
+        actor: str,
+        fallback_query: Any | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> bool:
+        """Cancel a single scheduled publication job/session and revert its Drive file state."""
+        session = self.pending_proposals.get(proposal_id)
+        data = payload or {}
+        file_meta = session.file_metadata if session is not None else (data.get("file_metadata") or {})
+        file_id = str(file_meta.get("id", "")).strip()
+        file_name = str(file_meta.get("name", file_id or proposal_id))
+        doc_label = (
+            (session.doc_header or session.existing_doc_header)
+            if session is not None
+            else str(data.get("doc_header") or data.get("existing_doc_header") or "")
+        )
+        is_existing = (
+            session.is_existing_guideline
+            if session is not None
+            else bool(data.get("is_existing_guideline", False))
+        )
+        month_folder_id = (
+            session.month_folder_id
+            if session is not None
+            else str(data.get("month_folder_id", ""))
+        )
+
+        removed_any = self._remove_scheduler_job(f"publish_{proposal_id}")
+
+        if file_id:
+            cancelled_for_file = await self._cancel_scheduled_jobs_for_file(
+                file_id,
+                exclude_proposal_id=proposal_id,
+            )
+            if cancelled_for_file:
+                removed_any = True
+
+        await asyncio.to_thread(
+            remove_scheduled_session,
+            proposal_id,
+            self.settings.state_file_path,
+        )
+        if session is not None and session.status == "scheduled":
+            removed_any = True
+        if session is not None:
+            session.status = "cancelled"
+        if data:
+            removed_any = True
+
+        if file_id:
+            if doc_label or is_existing:
+                await asyncio.to_thread(
+                    mark_file_state,
+                    file_id,
+                    "ALREADY_IN_GUIDELINES",
+                    {"name": file_name, "matched_entry": doc_label or file_name},
+                    self.settings.state_file_path,
+                )
+            else:
+                await asyncio.to_thread(
+                    mark_file_state,
+                    file_id,
+                    "PENDING_APPROVAL",
+                    {"name": file_name, "month_folder_id": month_folder_id},
+                    self.settings.state_file_path,
+                )
+
+        if session is not None and (session.admin_messages or fallback_query is not None):
+            await self._sync_proposal_cards(
+                session,
+                header=f"🛑 Programación cancelada por {actor} ({doc_label or file_name}) — Ya no se publicará",
+                reply_markup=None,
+                fallback_query=fallback_query,
+            )
+        logger.info(
+            "Programación %s (%s) cancelada manualmente por %s.",
+            proposal_id,
+            file_name,
+            actor,
+        )
+        return removed_any
+
+    async def _collect_scheduled_entries(self) -> list[dict[str, Any]]:
+        """Collect all active scheduled publications across scheduler, memory, and `state.json`."""
+        saved_sessions = await asyncio.to_thread(
+            load_scheduled_sessions,
+            self.settings.state_file_path,
+        )
+        jobs_by_pid: dict[str, Any] = {}
+        for job in sorted(
+            (j for j in self.scheduler.get_jobs() if j.id.startswith("publish_")),
+            key=lambda j: getattr(j, "next_run_time", None) or datetime.max.replace(tzinfo=timezone.utc),
+        ):
+            pid = job.id[len("publish_"):]
+            jobs_by_pid[pid] = job
+
+        ordered_pids: list[str] = list(jobs_by_pid.keys())
+        for pid, sess in self.pending_proposals.items():
+            if sess.status == "scheduled" and pid not in jobs_by_pid:
+                ordered_pids.append(pid)
+        for pid in saved_sessions:
+            if pid not in jobs_by_pid and pid not in ordered_pids:
+                ordered_pids.append(pid)
+
+        entries: list[dict[str, Any]] = []
+        for pid in ordered_pids:
+            sess = self.pending_proposals.get(pid)
+            payload = saved_sessions.get(pid)
+            job = jobs_by_pid.get(pid)
+            if sess is not None:
+                prop = sess.proposal
+                label = (
+                    sess.doc_header
+                    or sess.existing_doc_header
+                    or str(sess.file_metadata.get("name", ""))
+                    or prop.short_title
+                    or pid
+                )
+                raw_when = prop.scheduled_time
+            elif payload is not None:
+                prop_dict = payload.get("proposal") or {}
+                file_meta = payload.get("file_metadata") or {}
+                label = (
+                    str(payload.get("doc_header") or "")
+                    or str(payload.get("existing_doc_header") or "")
+                    or str(file_meta.get("name") or "")
+                    or str(prop_dict.get("short_title") or "")
+                    or pid
+                )
+                raw_when = str(prop_dict.get("scheduled_time") or "")
+            else:
+                label = pid
+                raw_when = ""
+
+            when_str = "Sin fecha"
+            next_run = getattr(job, "next_run_time", None) if job is not None else None
+            if next_run is not None:
+                when_str = next_run.astimezone(self.settings.tzinfo).strftime("%d/%m %H:%M")
+            elif raw_when:
+                try:
+                    dt = datetime.fromisoformat(raw_when)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=self.settings.tzinfo)
+                    when_str = dt.astimezone(self.settings.tzinfo).strftime("%d/%m %H:%M")
+                except Exception:
+                    when_str = raw_when
+
+            entries.append(
+                {
+                    "proposal_id": pid,
+                    "label": label,
+                    "when": when_str,
+                    "session": sess,
+                    "payload": payload,
+                }
+            )
+        return entries
+
     async def _handle_unschedule_callback(
         self,
         update: Update,
@@ -1790,42 +2018,10 @@ class NelHealthCoachBot:
             return
 
         actor = self._resolve_admin_actor_name(update)
-        file_id = str(session.file_metadata.get("id", ""))
-        file_name = str(session.file_metadata.get("name", file_id))
-        doc_label = session.doc_header or session.existing_doc_header
-
-        await self._cancel_scheduled_jobs_for_file(file_id, exclude_proposal_id="")
-        session.status = "cancelled"
-
-        if file_id:
-            if doc_label or session.is_existing_guideline:
-                await asyncio.to_thread(
-                    mark_file_state,
-                    file_id,
-                    "ALREADY_IN_GUIDELINES",
-                    {"name": file_name, "matched_entry": doc_label or file_name},
-                    self.settings.state_file_path,
-                )
-            else:
-                await asyncio.to_thread(
-                    mark_file_state,
-                    file_id,
-                    "PENDING_APPROVAL",
-                    {"name": file_name, "month_folder_id": session.month_folder_id},
-                    self.settings.state_file_path,
-                )
-
-        await self._sync_proposal_cards(
-            session,
-            header=f"🛑 Programación cancelada por {actor} ({doc_label or file_name}) — Ya no se publicará",
-            reply_markup=None,
-            fallback_query=query,
-        )
-        logger.info(
-            "Programación %s (%s) cancelada manualmente por %s.",
+        await self._unschedule_session(
             proposal_id,
-            file_name,
-            actor,
+            actor=actor,
+            fallback_query=query,
         )
 
     def _record_approval_in_drive_sync(
@@ -1899,6 +2095,26 @@ class NelHealthCoachBot:
                     entry_lines=entry_lines,
                     credentials_path=creds,
                 )
+
+            try:
+                tz = self._get_reference_now().tzinfo
+                written_entries = parse_guidelines_entries(
+                    "\n".join(entry_lines),
+                    default_tz=tz,
+                )
+                if written_entries:
+                    baseline_entries = parse_guidelines_entries(
+                        latest_guidelines,
+                        default_tz=tz,
+                    )
+                    upsert_guideline_entry_snapshot(
+                        month_folder_id,
+                        written_entries[0],
+                        self.settings.state_file_path,
+                        baseline_entries=baseline_entries,
+                    )
+            except Exception as snap_exc:
+                logger.debug("No se pudo actualizar snapshot tras escribir Pautas: %s", snap_exc)
 
         if session.is_existing_guideline or not file_id or new_filename == old_name:
             final_name = old_name
@@ -2242,6 +2458,8 @@ class NelHealthCoachBot:
                             duration_days=proposal.ads_duration_days,
                             target_link=proposal.target_link,
                             saved_audience_name=self.settings.meta_saved_audience_name,
+                            dsa_beneficiary=self.settings.meta_ads_beneficiary,
+                            dsa_payor=self.settings.meta_ads_payor,
                         )
                         ads_summary = (
                             f"Activa (Campaign={ad_res.campaign_id}, Ad={ad_res.ad_id}, "
@@ -2350,6 +2568,12 @@ class NelHealthCoachBot:
                             session.month_folder_id,
                             header_to_mark,
                             self.settings.google_application_credentials,
+                        )
+                        await asyncio.to_thread(
+                            mark_guideline_snapshot_published,
+                            session.month_folder_id,
+                            header_to_mark,
+                            self.settings.state_file_path,
                         )
                     except Exception as doc_mark_exc:
                         logger.warning(
@@ -2807,6 +3031,12 @@ class NelHealthCoachBot:
                         entry.header,
                         self.settings.google_application_credentials,
                     )
+                    await asyncio.to_thread(
+                        mark_guideline_snapshot_published,
+                        self.cached_pautas_month_folder_id,
+                        entry.header,
+                        self.settings.state_file_path,
+                    )
                 except Exception as doc_mark_exc:
                     logger.warning(
                         "No se pudo escribir [PUBLICADO] en Google Docs para '%s': %s",
@@ -2954,6 +3184,401 @@ class NelHealthCoachBot:
             ]
         )
         await self._send_long_html_message("\n".join(lines), reply_markup=keyboard)
+
+    def _find_sessions_for_guideline(
+        self,
+        *,
+        month_folder_id: str,
+        header: str,
+        short_title: str,
+    ) -> list[ProposalSession]:
+        """Return active `scheduled`/`pending` sessions matching a `Pautas` entry."""
+        header_key = _normalize_match_text(_strip_published_marker(header))
+        title_key = _normalize_match_text(short_title)
+        matches: list[ProposalSession] = []
+        for sess in self.pending_proposals.values():
+            if sess.status not in {"scheduled", "pending"}:
+                continue
+            if sess.month_folder_id and month_folder_id and sess.month_folder_id != month_folder_id:
+                continue
+            doc_key = _normalize_match_text(_strip_published_marker(sess.doc_header))
+            ex_key = _normalize_match_text(_strip_published_marker(sess.existing_doc_header))
+            sess_title_key = _normalize_match_text(sess.proposal.short_title)
+            if (
+                (header_key and (doc_key == header_key or ex_key == header_key))
+                or (title_key and sess_title_key == title_key)
+            ):
+                matches.append(sess)
+        return matches
+
+    def _apply_guideline_entry_to_session(
+        self,
+        session: ProposalSession,
+        entry: GuidelineEntry,
+        guidelines_text: str,
+    ) -> None:
+        """Apply manual Google Doc edits from `entry` onto an existing `ProposalSession`."""
+        clean_header = _strip_published_marker(entry.header)
+        session.guidelines_text = guidelines_text
+        if clean_header:
+            session.doc_header = clean_header
+            session.existing_doc_header = clean_header
+
+        is_story = (session.proposal.media_type == "STORIES") or bool(
+            re.match(r"^historia\b", entry.header.strip(), re.IGNORECASE)
+        )
+        p = session.proposal
+        p.short_title = entry.short_title or p.short_title
+        p.hook_title = entry.hook_title or p.hook_title
+        p.caption = entry.caption if is_story else (entry.caption or p.caption)
+        if not is_story and entry.hashtags.strip():
+            p.hashtags = normalize_hashtags(entry.hashtags, max_count=MAX_INSTAGRAM_HASHTAGS)
+        p.promote_in_ads = entry.promote_in_ads
+        p.ads_daily_budget_usd = entry.ads_daily_budget_usd if entry.promote_in_ads else 0.0
+        p.ads_duration_days = entry.ads_duration_days if entry.promote_in_ads else 0
+        p.ads_recommendation = entry.ads_raw or (
+            "Orgánico." if not entry.promote_in_ads else "Meta Ads."
+        )
+        p.has_keyword_cta = entry.has_keyword_cta
+        p.keyword = entry.keyword
+        if entry.has_keyword_cta:
+            p.target_link = entry.target_link or p.target_link or self.settings.website_url
+            resolved_dm = entry.dm_message.strip()
+            if resolved_dm:
+                p.dm_message = ensure_dm_website_cta(resolved_dm, self.settings.website_url)
+            elif entry.keyword:
+                p.dm_message = _default_dm_message(
+                    entry.keyword,
+                    p.target_link or self.settings.website_url,
+                    website_url=self.settings.website_url,
+                )
+        else:
+            p.target_link = entry.target_link
+            p.dm_message = entry.dm_message.strip()
+        p.public_reply_text = entry.public_reply_text
+        p.tiktok_caption = (
+            ""
+            if is_story
+            else (entry.caption or entry.hook_title or p.short_title)
+        )
+
+    async def sync_manual_guideline_changes(
+        self,
+        *,
+        month_folder_id: str,
+        guidelines_text: str,
+    ) -> list[dict[str, Any]]:
+        """Detect manual edits in the monthly `Pautas` Doc, sync state/queue, and notify Telegram."""
+        now = self._get_reference_now()
+        entries = parse_guidelines_entries(guidelines_text, default_tz=now.tzinfo)
+        prev_snapshot = await asyncio.to_thread(
+            get_guideline_month_snapshot,
+            month_folder_id,
+            self.settings.state_file_path,
+        )
+        if prev_snapshot is None:
+            await asyncio.to_thread(
+                save_guideline_month_snapshot,
+                month_folder_id,
+                entries,
+                self.settings.state_file_path,
+            )
+            return []
+
+        current_entries_by_key: dict[str, GuidelineEntry] = {}
+        current_snaps_by_key: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            snap = guideline_entry_snapshot(entry)
+            h_key = snap["header_key"]
+            current_entries_by_key[h_key] = entry
+            current_snaps_by_key[h_key] = snap
+
+        state_snapshot = await asyncio.to_thread(load_state, self.settings.state_file_path)
+        recorded_files = state_snapshot.get("files", {})
+        detected_events: list[dict[str, Any]] = []
+        now_local_str = now.strftime("%d/%m %H:%M")
+
+        def _find_recorded_file(header_str: str) -> tuple[str, str]:
+            target_key = _normalize_match_text(_strip_published_marker(header_str))
+            if not target_key:
+                return "", ""
+            for fid, meta in recorded_files.items():
+                if not isinstance(meta, dict):
+                    continue
+                m_key = _normalize_match_text(_strip_published_marker(str(meta.get("matched_entry", ""))))
+                d_key = _normalize_match_text(_strip_published_marker(str(meta.get("doc_header", ""))))
+                if target_key in {m_key, d_key}:
+                    return str(fid), str(meta.get("name", fid))
+            return "", ""
+
+        for h_key, entry in current_entries_by_key.items():
+            new_snap = current_snaps_by_key[h_key]
+            old_snap = prev_snapshot.get(h_key)
+
+            if old_snap is None:
+                matched_fid, matched_fname = _find_recorded_file(entry.header)
+                event = {
+                    "month_folder_id": month_folder_id,
+                    "header": entry.header,
+                    "file_id": matched_fid,
+                    "file_name": matched_fname,
+                    "change_type": "added",
+                    "changed_fields": [],
+                    "action_taken": "Registrada en seguimiento de Pautas (usa /pautas para revisarla o programarla)",
+                    "detected_at": datetime.now(timezone.utc).isoformat(),
+                    "detected_at_local": now_local_str,
+                }
+                await asyncio.to_thread(
+                    record_manual_guideline_change,
+                    event,
+                    self.settings.state_file_path,
+                )
+                detected_events.append(event)
+                continue
+
+            if old_snap.get("fingerprint") == new_snap.get("fingerprint"):
+                continue
+
+            changed_fields = diff_guideline_snapshots(old_snap, new_snap)
+            if not changed_fields:
+                continue
+
+            matched_sessions = self._find_sessions_for_guideline(
+                month_folder_id=month_folder_id,
+                header=entry.header,
+                short_title=entry.short_title,
+            )
+            matched_fid, matched_fname = _find_recorded_file(entry.header)
+            action_notes: list[str] = []
+
+            for sess in matched_sessions:
+                s_fid = str(sess.file_metadata.get("id", "")).strip()
+                s_fname = str(sess.file_metadata.get("name", s_fid))
+                if s_fid and not matched_fid:
+                    matched_fid, matched_fname = s_fid, s_fname
+
+                if sess.status == "scheduled":
+                    if entry.is_marked_published:
+                        await self._unschedule_session(
+                            sess.proposal_id,
+                            actor="Edición manual en Doc Pautas",
+                        )
+                        await asyncio.to_thread(
+                            mark_guideline_header_published,
+                            entry.header,
+                            month_folder_id,
+                            s_fid,
+                            self.settings.state_file_path,
+                        )
+                        if s_fid:
+                            await asyncio.to_thread(
+                                mark_file_state,
+                                s_fid,
+                                "PUBLISHED",
+                                {
+                                    "name": s_fname,
+                                    "doc_header": entry.header,
+                                    "manually_published": True,
+                                    "manual_edit_at": datetime.now(timezone.utc).isoformat(),
+                                },
+                                self.settings.state_file_path,
+                            )
+                        action_notes.append(
+                            "Marcada como [PUBLICADO] manualmente — envío programado cancelado"
+                        )
+                        continue
+
+                    self._apply_guideline_entry_to_session(sess, entry, guidelines_text)
+                    new_dt = entry.scheduled_dt
+                    if new_dt is not None:
+                        if new_dt.tzinfo is None:
+                            new_dt = new_dt.replace(tzinfo=now.tzinfo)
+                        sess.proposal.scheduled_time = new_dt.isoformat()
+                        if new_dt.astimezone(timezone.utc) > datetime.now(timezone.utc):
+                            await self._persist_scheduled_session(sess)
+                            if s_fid:
+                                await asyncio.to_thread(
+                                    mark_file_state,
+                                    s_fid,
+                                    "APPROVED",
+                                    {
+                                        "name": s_fname,
+                                        "doc_header": sess.doc_header or entry.header,
+                                        "scheduled_time": new_dt.isoformat(),
+                                        "manual_edit_at": datetime.now(timezone.utc).isoformat(),
+                                    },
+                                    self.settings.state_file_path,
+                                )
+                            self._remove_scheduler_job(f"publish_{sess.proposal_id}")
+                            self.scheduler.add_job(
+                                self.execute_publication,
+                                trigger=DateTrigger(run_date=new_dt),
+                                args=[sess.proposal_id],
+                                id=f"publish_{sess.proposal_id}",
+                                replace_existing=True,
+                                misfire_grace_time=3600,
+                            )
+                            if sess.admin_messages:
+                                await self._sync_proposal_cards(
+                                    sess,
+                                    header=(
+                                        f"✏️ Editada manualmente en Doc Pautas ({entry.header}) — "
+                                        f"Reprogramada para {new_dt.strftime('%d/%m %H:%M')}"
+                                    ),
+                                    ai_note="Cambios manuales sincronizados automáticamente desde Google Docs.",
+                                    reply_markup=self._build_scheduled_keyboard(sess.proposal_id),
+                                )
+                            action_notes.append(
+                                f"Cola actualizada y reprogramada para {new_dt.strftime('%d/%m/%Y %H:%M')}"
+                            )
+                        else:
+                            await self._unschedule_session(
+                                sess.proposal_id,
+                                actor="Edición manual en Doc Pautas",
+                            )
+                            action_notes.append(
+                                "La nueva fecha en el Doc ya pasó — programación pausada para revisión en /pautas"
+                            )
+                    else:
+                        await self._persist_scheduled_session(sess)
+                        if sess.admin_messages:
+                            await self._sync_proposal_cards(
+                                sess,
+                                header=f"✏️ Editada manualmente en Doc Pautas ({entry.header})",
+                                ai_note="Cambios manuales sincronizados automáticamente desde Google Docs.",
+                                reply_markup=self._build_scheduled_keyboard(sess.proposal_id),
+                            )
+                        action_notes.append("Contenido programado actualizado según el Doc Pautas")
+
+                elif sess.status == "pending":
+                    self._apply_guideline_entry_to_session(sess, entry, guidelines_text)
+                    if entry.scheduled_dt is not None:
+                        p_dt = entry.scheduled_dt
+                        if p_dt.tzinfo is None:
+                            p_dt = p_dt.replace(tzinfo=now.tzinfo)
+                        sess.proposal.scheduled_time = p_dt.isoformat()
+                    if sess.admin_messages:
+                        await self._sync_proposal_cards(
+                            sess,
+                            header=f"✏️ Actualizada manualmente en Doc Pautas ({entry.header})",
+                            ai_note="Propuesta sincronizada con los cambios manuales del documento.",
+                            reply_markup=self._build_session_keyboard(sess),
+                        )
+                    action_notes.append("Propuesta pendiente actualizada con los cambios del Doc")
+
+            if not matched_sessions and matched_fid:
+                prev_rec = dict(recorded_files.get(matched_fid) or {})
+                prev_status = str(prev_rec.get("status", "ALREADY_IN_GUIDELINES")).upper()
+                if entry.is_marked_published:
+                    prev_status = "PUBLISHED"
+                prev_rec["name"] = matched_fname
+                prev_rec["matched_entry"] = entry.header
+                prev_rec["manual_edit_at"] = datetime.now(timezone.utc).isoformat()
+                await asyncio.to_thread(
+                    mark_file_state,
+                    matched_fid,
+                    prev_status,
+                    prev_rec,
+                    self.settings.state_file_path,
+                )
+                action_notes.append(
+                    "Registro en state.json actualizado (disponible en /pautas)"
+                )
+
+            if not action_notes:
+                action_notes.append("Snapshot de Pautas actualizado")
+
+            event = {
+                "month_folder_id": month_folder_id,
+                "header": entry.header,
+                "file_id": matched_fid,
+                "file_name": matched_fname,
+                "change_type": "modified",
+                "changed_fields": changed_fields,
+                "action_taken": "; ".join(action_notes),
+                "detected_at": datetime.now(timezone.utc).isoformat(),
+                "detected_at_local": now_local_str,
+            }
+            await asyncio.to_thread(
+                record_manual_guideline_change,
+                event,
+                self.settings.state_file_path,
+            )
+            detected_events.append(event)
+
+        for h_key, old_snap in prev_snapshot.items():
+            if h_key in current_entries_by_key:
+                continue
+            old_header = str(old_snap.get("header", h_key))
+            old_title = str(old_snap.get("short_title", ""))
+            matched_sessions = self._find_sessions_for_guideline(
+                month_folder_id=month_folder_id,
+                header=old_header,
+                short_title=old_title,
+            )
+            matched_fid, matched_fname = _find_recorded_file(old_header)
+            action_taken = "Eliminada del seguimiento del Doc"
+            for sess in matched_sessions:
+                if sess.status == "scheduled":
+                    await self._unschedule_session(
+                        sess.proposal_id,
+                        actor="Pauta eliminada del Doc Pautas",
+                    )
+                    action_taken = "Programación en cola detenida al eliminarse la pauta del Doc"
+            event = {
+                "month_folder_id": month_folder_id,
+                "header": old_header,
+                "file_id": matched_fid,
+                "file_name": matched_fname,
+                "change_type": "removed",
+                "changed_fields": [],
+                "action_taken": action_taken,
+                "detected_at": datetime.now(timezone.utc).isoformat(),
+                "detected_at_local": now_local_str,
+            }
+            await asyncio.to_thread(
+                record_manual_guideline_change,
+                event,
+                self.settings.state_file_path,
+            )
+            detected_events.append(event)
+
+        await asyncio.to_thread(
+            save_guideline_month_snapshot,
+            month_folder_id,
+            entries,
+            self.settings.state_file_path,
+        )
+
+        if detected_events:
+            lines = [
+                f"📝 <b>Cambios manuales detectados en el documento Pautas ({len(detected_events)})</b>",
+                "",
+            ]
+            for ev in detected_events:
+                hdr = html.escape(str(ev.get("header", "")))
+                fname = str(ev.get("file_name", ""))
+                file_tag = f" (<code>{html.escape(fname)}</code>)" if fname else ""
+                ctype = ev.get("change_type")
+                if ctype == "added":
+                    lines.append(f"• ➕ <b>{hdr}</b>{file_tag} — Agregada manualmente")
+                elif ctype == "removed":
+                    lines.append(f"• 🗑️ <b>{hdr}</b>{file_tag} — Eliminada manualmente del Doc")
+                else:
+                    fields_txt = ", ".join(html.escape(str(f)) for f in (ev.get("changed_fields") or []))
+                    lines.append(f"• ✏️ <b>{hdr}</b>{file_tag} — Cambios: <code>{fields_txt}</code>")
+                lines.append(f"  ↳ <i>{html.escape(str(ev.get('action_taken', '')))}</i>")
+            lines.append(
+                "\n<i>Estos cambios quedaron registrados y se tomarán en cuenta automáticamente en las siguientes pautas.</i>"
+            )
+            await self._send_long_html_message("\n".join(lines))
+            logger.info(
+                "Sincronizados %d cambio(s) manual(es) del documento Pautas (%s).",
+                len(detected_events),
+                month_folder_id,
+            )
+
+        return detected_events
 
     async def _run_trends_analysis(
         self,
@@ -3369,6 +3994,8 @@ class NelHealthCoachBot:
             "• /recursos — Escanear y listar archivos en Guías PDF y recursos en Drive\n"
             "• /mensajes (o /dms) — Revisar DMs y solicitudes de mensajes pendientes en Instagram\n"
             "• /pautas — Listar pautas del documento aún sin publicar (editar fecha, caption o publicar)\n"
+            "• /republicar — Reabrir una publicación ya marcada como publicada (p. ej. si cambiaste el video)\n"
+            "• /cancelar — Cancelar en lote las publicaciones programadas y/o propuestas pendientes\n"
             "• /calendario — Ver agenda y huecos libres de los próximos 14 días\n"
             "• /sugerencias (o /suggest, /tendencias) — Analizar tendencias actuales y sugerir nuevas ideas virales\n"
             "• /guion [tema] — Generar un guion hablado listo para grabar y guardarlo en Drive\n"
@@ -4089,6 +4716,61 @@ class NelHealthCoachBot:
         forwarded, _, _, _ = await self._poll_instagram_dms_detailed()
         return forwarded
 
+    async def poll_instagram_comments(self) -> int:
+        """Poll recent IG posts' comments as resilient fallback when Meta comment webhooks don't arrive."""
+        meta_token = await asyncio.to_thread(self._get_effective_meta_token)
+        state = await asyncio.to_thread(load_state, self.settings.state_file_path)
+        media_posts = state.get("media_posts", {})
+        ordered_state_mids = [
+            mid
+            for mid, _ in sorted(
+                media_posts.items(),
+                key=lambda kv: str((kv[1] or {}).get("published_at", "")),
+                reverse=True,
+            )[:12]
+        ]
+        recent_ig = await fetch_recent_instagram_media(
+            ig_user_id=self.settings.ig_user_id,
+            access_token=meta_token,
+            limit=10,
+        )
+        recent_mids = [str(m.get("id", "")).strip() for m in recent_ig if m.get("id")]
+        candidate_mids = ordered_state_mids + [m for m in recent_mids if m not in ordered_state_mids]
+        if not candidate_mids:
+            return 0
+
+        comments = await fetch_media_comments_for_polling(
+            media_ids=candidate_mids[:15],
+            ig_user_id=self.settings.ig_user_id,
+            access_token=meta_token,
+            since_hours=72,
+        )
+        processed_count = 0
+        for item in comments:
+            cid = item.get("comment_id", "")
+            if not cid:
+                continue
+            already_done = await asyncio.to_thread(
+                is_comment_processed,
+                cid,
+                self.settings.state_file_path,
+            )
+            if already_done or any(
+                s.event_id == cid for s in self.pending_ig_interactions.values()
+            ):
+                continue
+            await _process_comment_event(
+                settings=self.settings,
+                comment_id=cid,
+                media_id=item.get("media_id", ""),
+                comment_text=item.get("text", ""),
+                username=item.get("username", ""),
+                from_id=item.get("from_id", ""),
+                interaction_callback=self.handle_incoming_ig_interaction,
+            )
+            processed_count += 1
+        return processed_count
+
     async def check_meta_token_health(self, *, notify_always: bool = False) -> MetaTokenStatus:
         """Inspect META_ACCESS_TOKEN expiry, auto-extend when possible, and alert admins if needed."""
         current_token = await asyncio.to_thread(self._get_effective_meta_token)
@@ -4273,6 +4955,301 @@ class NelHealthCoachBot:
             logger.exception("Error ejecutando /token: %s", exc)
             await self.notify_error(f"Error consultando estado de credenciales: {exc}")
 
+    async def cmd_cancelar(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        if not self._is_authorized_admin(update):
+            return
+
+        scheduled_entries = await self._collect_scheduled_entries()
+        pending_sessions = [
+            s for s in self.pending_proposals.values() if s.status == "pending"
+        ]
+
+        if not scheduled_entries and not pending_sessions:
+            await update.effective_message.reply_text(
+                "ℹ️ No hay publicaciones programadas en cola ni propuestas esperando aprobación en este momento.\n\n"
+                "Si deseas revisar o marcar como publicadas las pautas del documento mensual, usa /pautas.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        lines = ["🛑 <b>Cancelar pautas pendientes por publicar</b>\n"]
+        if scheduled_entries:
+            lines.append(f"🕒 <b>Publicaciones programadas en cola ({len(scheduled_entries)}):</b>")
+            for item in scheduled_entries[:15]:
+                lines.append(
+                    f"  • <code>{html.escape(str(item['label']))}</code> — {html.escape(str(item['when']))}"
+                )
+            if len(scheduled_entries) > 15:
+                lines.append(f"  <i>... y {len(scheduled_entries) - 15} más</i>")
+            lines.append("")
+
+        if pending_sessions:
+            lines.append(f"📝 <b>Propuestas esperando aprobación ({len(pending_sessions)}):</b>")
+            for sess in pending_sessions[:15]:
+                label = (
+                    sess.existing_doc_header
+                    or sess.doc_header
+                    or str(sess.file_metadata.get("name", sess.proposal.short_title))
+                )
+                lines.append(f"  • <code>{html.escape(label)}</code>")
+            if len(pending_sessions) > 15:
+                lines.append(f"  <i>... y {len(pending_sessions) - 15} más</i>")
+            lines.append("")
+
+        lines.append(
+            "<i>Nota: Las pautas canceladas ya no se publicarán automáticamente, pero las que ya estaban "
+            "en el documento Pautas seguirán disponibles en /pautas por si luego deseas editarlas o reprogramarlas.</i>"
+        )
+
+        rows: list[list[InlineKeyboardButton]] = []
+        if scheduled_entries:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🛑 Cancelar programadas ({len(scheduled_entries)})",
+                        callback_data="cancel_all:scheduled",
+                    )
+                ]
+            )
+        if pending_sessions:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🗑️ Descartar propuestas pendientes ({len(pending_sessions)})",
+                        callback_data="cancel_all:pending",
+                    )
+                ]
+            )
+        if scheduled_entries and pending_sessions:
+            total_cnt = len(scheduled_entries) + len(pending_sessions)
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"💥 Cancelar TODO ({total_cnt})",
+                        callback_data="cancel_all:both",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "↩️ Mantener todo",
+                    callback_data="cancel_all:abort",
+                )
+            ]
+        )
+
+        await update.effective_message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    async def _handle_cancel_all_callback(
+        self,
+        update: Update,
+        query: Any,
+        scope: str,
+    ) -> None:
+        if scope == "abort":
+            await query.edit_message_text(
+                "↩️ Operación cancelada. Todas las pautas programadas y propuestas siguen activas.",
+                reply_markup=None,
+            )
+            return
+
+        if scope not in {"scheduled", "pending", "both"}:
+            await query.edit_message_reply_markup(reply_markup=None)
+            return
+
+        actor = self._resolve_admin_actor_name(update)
+        cancelled_scheduled = 0
+        discarded_pending = 0
+
+        if scope in {"scheduled", "both"}:
+            scheduled_entries = await self._collect_scheduled_entries()
+            for item in scheduled_entries:
+                pid = str(item["proposal_id"])
+                payload = item.get("payload")
+                if await self._unschedule_session(pid, actor=actor, payload=payload):
+                    cancelled_scheduled += 1
+
+        if scope in {"pending", "both"}:
+            pending_sessions = [
+                s for s in list(self.pending_proposals.values()) if s.status == "pending"
+            ]
+            for sess in pending_sessions:
+                await self._discard_pending_session(sess, actor=actor)
+                discarded_pending += 1
+
+        summary_parts: list[str] = []
+        if scope in {"scheduled", "both"}:
+            summary_parts.append(f"• Publicaciones programadas canceladas: <b>{cancelled_scheduled}</b>")
+        if scope in {"pending", "both"}:
+            summary_parts.append(f"• Propuestas pendientes descartadas: <b>{discarded_pending}</b>")
+
+        await query.edit_message_text(
+            f"🛑 <b>Cancelación masiva ejecutada por {html.escape(actor)}</b>\n\n"
+            + "\n".join(summary_parts)
+            + "\n\nYa no se publicará ninguna de las pautas canceladas. "
+            "Usa /status para verificar la cola o /pautas si deseas editar/reprogramar alguna más adelante.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=None,
+        )
+        logger.info(
+            "Cancelación masiva (%s) ejecutada por %s: programadas=%d, propuestas=%d.",
+            scope,
+            actor,
+            cancelled_scheduled,
+            discarded_pending,
+        )
+
+    async def cmd_republicar(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        if not self._is_authorized_admin(update):
+            return
+
+        state = await asyncio.to_thread(load_state, self.settings.state_file_path)
+        files_map = state.get("files", {})
+        published_items: list[tuple[str, dict[str, Any]]] = []
+        for fid, meta in files_map.items():
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("status", "")).upper() != "PUBLISHED":
+                continue
+            published_items.append((str(fid), dict(meta)))
+
+        published_items.sort(
+            key=lambda kv: str(kv[1].get("published_at") or kv[1].get("updated_at") or ""),
+            reverse=True,
+        )
+        if not published_items:
+            await update.effective_message.reply_text(
+                "ℹ️ No hay publicaciones marcadas como <code>PUBLISHED</code> para reabrir.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        self.cached_reopen_candidates = {}
+        lines = [
+            "🔄 <b>Reabrir publicación para republicar</b>",
+            "Selecciona la publicación cuyo video cambiaste o quieres volver a programar con Meta Ads:\n",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx, (fid, meta) in enumerate(published_items[:10]):
+            key = f"r{idx}"
+            label = str(meta.get("doc_header") or meta.get("name") or fid)
+            fname = str(meta.get("name") or fid)
+            self.cached_reopen_candidates[key] = {
+                "file_id": fid,
+                "name": fname,
+                "doc_header": str(meta.get("doc_header") or ""),
+                "month_folder_id": str(meta.get("month_folder_id") or ""),
+            }
+            lines.append(f"• <b>{html.escape(label)}</b> — <code>{html.escape(fname)}</code>")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"🔄 Reabrir: {label[:48]}",
+                        callback_data=f"reopen_pub:{key}",
+                    )
+                ]
+            )
+
+        await update.effective_message.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    async def _handle_republish_callback(
+        self,
+        update: Update,
+        query: Any,
+        target_key: str,
+    ) -> None:
+        item = self.cached_reopen_candidates.get(target_key)
+        if not item:
+            await query.edit_message_text(
+                "⚠️ La lista expiró. Ejecuta /republicar de nuevo.",
+                reply_markup=None,
+            )
+            return
+
+        actor = self._resolve_admin_actor_name(update)
+        fid = str(item["file_id"])
+        fname = str(item["name"])
+        doc_header = str(item.get("doc_header") or "")
+        month_folder_id = str(item.get("month_folder_id") or "")
+        if not month_folder_id:
+            now = self._get_reference_now()
+            res = await asyncio.to_thread(
+                ensure_current_month_folder,
+                self.settings.drive_root_folder_id,
+                now.strftime("%Y"),
+                now.strftime("%m"),
+                self.settings.google_application_credentials,
+                False,
+            )
+            month_folder_id = res.folder_id
+
+        if doc_header:
+            await asyncio.to_thread(
+                unmark_guideline_header_published,
+                doc_header,
+                self.settings.state_file_path,
+            )
+            if month_folder_id:
+                try:
+                    await asyncio.to_thread(
+                        unmark_entry_published_in_monthly_doc,
+                        month_folder_id,
+                        doc_header,
+                        self.settings.google_application_credentials,
+                    )
+                    await asyncio.to_thread(
+                        unmark_guideline_snapshot_published,
+                        month_folder_id,
+                        doc_header,
+                        self.settings.state_file_path,
+                    )
+                except Exception as exc:
+                    logger.warning("No se pudo limpiar [PUBLICADO] del Doc para '%s': %s", doc_header, exc)
+
+        await asyncio.to_thread(
+            clear_drive_file_published,
+            fid,
+            self.settings.google_application_credentials,
+        )
+        new_status = "ALREADY_IN_GUIDELINES" if doc_header else "PENDING_APPROVAL"
+        extra = (
+            {"name": fname, "matched_entry": doc_header}
+            if doc_header
+            else {"name": fname, "month_folder_id": month_folder_id}
+        )
+        await asyncio.to_thread(
+            mark_file_state,
+            fid,
+            new_status,
+            extra,
+            self.settings.state_file_path,
+        )
+        await query.edit_message_text(
+            f"✅ <b>Reabierta por {html.escape(actor)}:</b> <code>{html.escape(doc_header or fname)}</code>\n\n"
+            "• Si ya reemplazaste el video en Google Drive, usa <b>/pautas</b> para editar la fecha/Meta Ads y programarla.\n"
+            "• Si subiste un archivo nuevo con otro nombre, usa <b>/check</b> o <b>/pautas</b> para vincularlo.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=None,
+        )
+        logger.info("Publicación '%s' (%s) reabierta para republicar por %s.", doc_header or fname, fid, actor)
+
     async def cmd_status(
         self,
         update: Update,
@@ -4334,6 +5311,8 @@ def register_handlers(application: Application, bot_controller: NelHealthCoachBo
     application.add_handler(CommandHandler(["recursos", "pdfs", "guias"], bot_controller.cmd_recursos))
     application.add_handler(CommandHandler(["mensajes", "dms", "inbox"], bot_controller.cmd_mensajes))
     application.add_handler(CommandHandler(["pautas", "pendientes"], bot_controller.cmd_pautas))
+    application.add_handler(CommandHandler(["republicar", "reabrir"], bot_controller.cmd_republicar))
+    application.add_handler(CommandHandler(["cancelar", "cancel"], bot_controller.cmd_cancelar))
     application.add_handler(CommandHandler("calendario", bot_controller.cmd_calendario))
     application.add_handler(
         CommandHandler(["tendencias", "sugerencias", "suggest"], bot_controller.cmd_tendencias)

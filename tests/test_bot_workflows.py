@@ -1025,5 +1025,570 @@ class TestScheduledPostEditAndUnschedule(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(load_state(bot_ctrl.settings.state_file_path)["files"]["f_pauta_1"]["status"], "ALREADY_IN_GUIDELINES")
 
 
+class TestBulkCancelCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_cmd_cancelar_when_empty_reports_no_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            msg = MagicMock()
+            msg.reply_text = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                effective_message=msg,
+            )
+
+            await bot_ctrl.cmd_cancelar(upd, SimpleNamespace())
+
+            msg.reply_text.assert_awaited_once()
+            text = msg.reply_text.call_args.args[0]
+            self.assertIn("No hay publicaciones programadas", text)
+            self.assertIsNone(msg.reply_text.call_args.kwargs.get("reply_markup"))
+
+    async def test_cmd_cancelar_scheduled_only_and_both_scopes(self) -> None:
+        from apscheduler.triggers.date import DateTrigger
+        from drive_service import load_scheduled_sessions, load_state, save_scheduled_session
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            future_dt = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+
+            def _make_prop(title: str) -> PostProposal:
+                return PostProposal(
+                    content_summary="Resumen",
+                    has_presenter_on_camera=True,
+                    post_category="MAIN",
+                    short_title=title,
+                    hook_title="Gancho",
+                    caption="Texto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                    hashtags="#Salud #Habitos #Energia #Sueno #NelHealthCoach",
+                    trend_alignment="Trend",
+                    media_type="REELS",
+                    scheduled_time=future_dt.isoformat(),
+                    schedule_reasoning="Razón",
+                    promote_in_ads=False,
+                    ads_daily_budget_usd=0.0,
+                    ads_duration_days=0,
+                    ads_recommendation="Orgánico.",
+                    has_keyword_cta=False,
+                    keyword="",
+                    target_link="",
+                    dm_message="",
+                    public_reply_text="",
+                    publish_to_tiktok=True,
+                    tiktok_caption="TikTok",
+                )
+
+            sched_sess = ProposalSession(
+                proposal_id="sched_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "file_sched_1", "name": "01. Digestivo.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=_make_prop("Digestivo"),
+                status="scheduled",
+                doc_header="1. Digestivo",
+                admin_messages={1001: 201},
+            )
+            pend_sess = ProposalSession(
+                proposal_id="pend_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "file_pend_1", "name": "nuevo.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=_make_prop("Nuevo video"),
+                status="pending",
+                admin_messages={1001: 202},
+            )
+            bot_ctrl.pending_proposals["sched_1"] = sched_sess
+            bot_ctrl.pending_proposals["pend_1"] = pend_sess
+            save_scheduled_session("sched_1", bot_ctrl._serialize_session(sched_sess), bot_ctrl.settings.state_file_path)
+            bot_ctrl.scheduler.add_job(
+                bot_ctrl.execute_publication,
+                trigger=DateTrigger(run_date=future_dt),
+                args=["sched_1"],
+                id="publish_sched_1",
+            )
+
+            msg = MagicMock()
+            msg.reply_text = AsyncMock()
+            upd_cmd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                effective_message=msg,
+            )
+            await bot_ctrl.cmd_cancelar(upd_cmd, SimpleNamespace())
+
+            markup = msg.reply_text.call_args.kwargs["reply_markup"]
+            cb_data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+            self.assertEqual(
+                cb_data,
+                ["cancel_all:scheduled", "cancel_all:pending", "cancel_all:both", "cancel_all:abort"],
+            )
+
+            # Cancel only scheduled first -> pending proposal remains intact
+            query_sched = MagicMock()
+            query_sched.data = "cancel_all:scheduled"
+            query_sched.answer = AsyncMock()
+            query_sched.edit_message_text = AsyncMock()
+            upd_sched = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                callback_query=query_sched,
+            )
+            await bot_ctrl.handle_callback(upd_sched, SimpleNamespace())
+
+            self.assertEqual(sched_sess.status, "cancelled")
+            self.assertEqual(pend_sess.status, "pending")
+            self.assertIsNone(bot_ctrl.scheduler.get_job("publish_sched_1"))
+            self.assertEqual(load_scheduled_sessions(bot_ctrl.settings.state_file_path), {})
+            self.assertEqual(
+                load_state(bot_ctrl.settings.state_file_path)["files"]["file_sched_1"]["status"],
+                "ALREADY_IN_GUIDELINES",
+            )
+
+            # Now cancel pending via cancel_all:both (with no scheduled left, still discards pending)
+            query_both = MagicMock()
+            query_both.data = "cancel_all:both"
+            query_both.answer = AsyncMock()
+            query_both.edit_message_text = AsyncMock()
+            upd_both = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                callback_query=query_both,
+            )
+            await bot_ctrl.handle_callback(upd_both, SimpleNamespace())
+
+            self.assertEqual(pend_sess.status, "discarded")
+            self.assertEqual(
+                load_state(bot_ctrl.settings.state_file_path)["files"]["file_pend_1"]["status"],
+                "DISCARDED",
+            )
+
+
+class TestManualGuidelineSync(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_doc_edit_updates_scheduled_job_state_and_context(self) -> None:
+        from apscheduler.triggers.date import DateTrigger
+        from drive_service import (
+            format_manual_guideline_changes_context,
+            load_scheduled_sessions,
+            load_state,
+            save_scheduled_session,
+        )
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            tz = bot_ctrl.settings.tzinfo
+            dt1 = (datetime.now(tz) + timedelta(days=2)).replace(hour=18, minute=0, second=0, microsecond=0)
+            dt2 = (datetime.now(tz) + timedelta(days=4)).replace(hour=20, minute=30, second=0, microsecond=0)
+
+            doc_v1 = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "1. Digestivo activo\n"
+                f"Fecha: {dt1.strftime('%d/%m/%Y')}\n"
+                f"Horario: {dt1.strftime('%H:%M')}\n"
+                "Pauta en Meta Ads: No (orgánico)\n"
+                "Título / Gancho: Cuida tu digestión\n"
+                "Caption: Texto inicial.\n"
+                "Hashtags: #Salud #Digestion #Habitos #Energia #NelHealthCoach\n"
+            )
+            doc_v2 = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "1. Digestivo activo\n"
+                f"Fecha: {dt2.strftime('%d/%m/%Y')}\n"
+                f"Horario: {dt2.strftime('%H:%M')}\n"
+                "Pauta en Meta Ads: Sí ($6.00/día × 3 días)\n"
+                "Título / Gancho: Cuida tu digestión\n"
+                "Caption: Texto editado manualmente por Yisel.\n"
+                "Hashtags: #Salud #Digestion #Habitos #Energia #NelHealthCoach\n"
+            )
+
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Digestivo activo",
+                hook_title="Cuida tu digestión",
+                caption="Texto inicial.",
+                hashtags="#Salud #Digestion #Habitos #Energia #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=dt1.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="No (orgánico)",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto inicial.",
+            )
+            sess = ProposalSession(
+                proposal_id="sched_manual_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "fid_1", "name": "01. Digestivo activo.mp4", "mimeType": "video/mp4"},
+                guidelines_text=doc_v1,
+                proposal=prop,
+                status="scheduled",
+                doc_header="1. Digestivo activo",
+                admin_messages={1001: 901},
+            )
+            bot_ctrl.pending_proposals["sched_manual_1"] = sess
+            save_scheduled_session(
+                "sched_manual_1",
+                bot_ctrl._serialize_session(sess),
+                bot_ctrl.settings.state_file_path,
+            )
+            bot_ctrl.scheduler.add_job(
+                bot_ctrl.execute_publication,
+                trigger=DateTrigger(run_date=dt1),
+                args=["sched_manual_1"],
+                id="publish_sched_manual_1",
+            )
+
+            # 1st run initializes snapshot quietly
+            ev1 = await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v1,
+            )
+            self.assertEqual(ev1, [])
+            self.assertEqual(mock_tg_bot.send_message.await_count, 0)
+
+            # 2nd run with identical doc -> no events
+            ev2 = await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v1 + "\n",
+            )
+            self.assertEqual(ev2, [])
+
+            # 3rd run after Yisel manually edited the Google Doc
+            ev3 = await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v2,
+            )
+            self.assertEqual(len(ev3), 1)
+            self.assertEqual(ev3[0]["change_type"], "modified")
+            self.assertIn("Fecha", ev3[0]["changed_fields"])
+            self.assertIn("Horario", ev3[0]["changed_fields"])
+            self.assertIn("Meta Ads", ev3[0]["changed_fields"])
+            self.assertIn("Caption", ev3[0]["changed_fields"])
+
+            # ProposalSession, state.json, and APScheduler job are all updated
+            self.assertEqual(sess.proposal.caption, "Texto editado manualmente por Yisel.")
+            self.assertTrue(sess.proposal.promote_in_ads)
+            self.assertAlmostEqual(sess.proposal.ads_daily_budget_usd, 6.0)
+            self.assertEqual(sess.proposal.ads_duration_days, 3)
+            self.assertEqual(
+                datetime.fromisoformat(sess.proposal.scheduled_time),
+                dt2,
+            )
+            saved = load_scheduled_sessions(bot_ctrl.settings.state_file_path)
+            self.assertEqual(
+                saved["sched_manual_1"]["proposal"]["caption"],
+                "Texto editado manualmente por Yisel.",
+            )
+            st = load_state(bot_ctrl.settings.state_file_path)
+            self.assertEqual(st["files"]["fid_1"]["status"], "APPROVED")
+            self.assertEqual(st["files"]["fid_1"]["scheduled_time"], dt2.isoformat())
+
+            # Notification sent to Telegram + context ready for following proposals
+            self.assertGreaterEqual(mock_tg_bot.send_message.await_count, 1)
+            notif_text = mock_tg_bot.send_message.call_args_list[-1].kwargs["text"]
+            self.assertIn("Cambios manuales detectados", notif_text)
+            self.assertIn("1. Digestivo activo", notif_text)
+
+            ctx = format_manual_guideline_changes_context(
+                month_folder_id="month_1",
+                state_path=bot_ctrl.settings.state_file_path,
+            )
+            self.assertIn("Modificada manualmente: 1. Digestivo activo", ctx)
+            self.assertIn("Caption", ctx)
+
+            # 4th run: Yisel marks [PUBLICADO] directly in Doc -> cancels scheduled job
+            doc_v3 = doc_v2.replace("1. Digestivo activo", "1. Digestivo activo [PUBLICADO]")
+            ev4 = await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v3,
+            )
+            self.assertEqual(len(ev4), 1)
+            self.assertIn("Estado [PUBLICADO]", ev4[0]["changed_fields"])
+            self.assertEqual(sess.status, "cancelled")
+            self.assertIsNone(bot_ctrl.scheduler.get_job("publish_sched_manual_1"))
+            self.assertEqual(load_scheduled_sessions(bot_ctrl.settings.state_file_path), {})
+            self.assertEqual(
+                load_state(bot_ctrl.settings.state_file_path)["files"]["fid_1"]["status"],
+                "PUBLISHED",
+            )
+
+    async def test_bot_own_doc_write_does_not_trigger_manual_edit_alert(self) -> None:
+        from drive_service import parse_guidelines_entries, upsert_guideline_entry_snapshot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            tz = bot_ctrl.settings.tzinfo
+            dt1 = (datetime.now(tz) + timedelta(days=2)).replace(hour=18, minute=0, second=0, microsecond=0)
+
+            doc_v1 = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "1. Hidratación\n"
+                f"Fecha: {dt1.strftime('%d/%m/%Y')}\n"
+                f"Horario: {dt1.strftime('%H:%M')}\n"
+                "Pauta en Meta Ads: No (orgánico)\n"
+                "Título / Gancho: Bebe agua\n"
+                "Caption: Toma agua.\n"
+                "Hashtags: #Salud #Agua #Habitos #Energia #NelHealthCoach\n"
+            )
+            doc_v2 = doc_v1.replace("Toma agua.", "Toma agua todos los días.")
+
+            # Baseline initialized
+            await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v1,
+            )
+            # Bot writes doc_v2 and updates snapshot directly
+            written = parse_guidelines_entries(doc_v2, default_tz=tz)[0]
+            upsert_guideline_entry_snapshot(
+                "month_1",
+                written,
+                bot_ctrl.settings.state_file_path,
+            )
+            # Next poll sees doc_v2 -> must NOT alert as manual edit
+            events = await bot_ctrl.sync_manual_guideline_changes(
+                month_folder_id="month_1",
+                guidelines_text=doc_v2,
+            )
+            self.assertEqual(events, [])
+            self.assertEqual(mock_tg_bot.send_message.await_count, 0)
+
+
+class TestMetaAdsDsaCommentPollingAndRepublish(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _resp(status: int, payload: dict) -> MagicMock:
+        r = MagicMock()
+        r.status_code = status
+        r.is_error = status >= 400
+        r.json.return_value = payload
+        r.text = json.dumps(payload)
+        return r
+
+    async def test_promote_instagram_post_includes_dsa_fields_for_eu_targeting(self) -> None:
+        from meta_ads_service import promote_instagram_post
+
+        captured_adset_payloads: list[dict] = []
+
+        async def _mock_get(url: str, params: dict | None = None, **kwargs):
+            if url.endswith("/18123"):
+                return self._resp(200, {"boost_eligibility_info": {"eligible_to_boost": True}})
+            if url.endswith("/act_111"):
+                return self._resp(
+                    200,
+                    {"id": "act_111", "account_status": 1, "funding_source_details": {"display_string": "Visa 1234"}},
+                )
+            if url.endswith("/act_111/saved_audiences"):
+                return self._resp(
+                    200,
+                    {
+                        "data": [
+                            {
+                                "id": "aud1",
+                                "name": "mujeres",
+                                "targeting": {
+                                    "age_min": 25,
+                                    "age_max": 65,
+                                    "geo_locations": {"countries": ["US", "MX", "ES", "VE"]},
+                                },
+                            }
+                        ]
+                    },
+                )
+            if url.endswith("/me/accounts"):
+                return self._resp(
+                    200,
+                    {"data": [{"id": "page_1", "name": "Nelhealthcoach", "instagram_business_account": {"id": "ig_1"}}]},
+                )
+            raise AssertionError(f"Unexpected GET: {url}")
+
+        async def _mock_post(url: str, data: dict | None = None, **kwargs):
+            if url.endswith("/act_111/campaigns"):
+                return self._resp(200, {"id": "camp_1"})
+            if url.endswith("/act_111/adsets"):
+                captured_adset_payloads.append(dict(data or {}))
+                return self._resp(200, {"id": "adset_1"})
+            if url.endswith("/act_111/adcreatives"):
+                return self._resp(200, {"id": "creat_1"})
+            if url.endswith("/act_111/ads"):
+                return self._resp(200, {"id": "ad_1"})
+            raise AssertionError(f"Unexpected POST: {url}")
+
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(side_effect=_mock_get)
+        mock_client.post = AsyncMock(side_effect=_mock_post)
+        mock_client_cm = MagicMock()
+        mock_client_cm.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client_cm.__aexit__ = AsyncMock(return_value=False)
+
+        with patch("meta_ads_service.httpx.AsyncClient", return_value=mock_client_cm):
+            res = await promote_instagram_post(
+                access_token="tok",
+                ig_user_id="ig_1",
+                ad_account_id="111",
+                ig_media_id="18123",
+                post_name="Caminar",
+                daily_budget_usd=4.0,
+                duration_days=5,
+                saved_audience_name="mujeres",
+            )
+
+        self.assertEqual(res.ad_id, "ad_1")
+        self.assertEqual(captured_adset_payloads[0].get("dsa_beneficiary"), "Nelhealthcoach")
+        self.assertEqual(captured_adset_payloads[0].get("dsa_payor"), "Nelhealthcoach")
+
+    async def test_poll_instagram_comments_triggers_keyword_dm_and_skips_replied(self) -> None:
+        from drive_service import is_comment_processed, save_published_media
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            save_published_media(
+                media_id="media_libre",
+                file_id="file_libre",
+                has_keyword_cta=True,
+                keyword="LIBRE",
+                target_link="https://nelhealthcoach.com",
+                dm_message="¡Hola! Te envío info.\n\nhttps://nelhealthcoach.com",
+                public_reply_text="¡Te respondí al DM! 💪",
+                state_path=bot_ctrl.settings.state_file_path,
+            )
+
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+0000")
+            sent_dm_payloads: list[dict] = []
+            sent_reply_payloads: list[dict] = []
+
+            async def _mock_get(url: str, params: dict | None = None, **kwargs):
+                if url.endswith("/comments"):
+                    return self._resp(
+                        200,
+                        {
+                            "data": [
+                                {
+                                    "id": "c_unanswered",
+                                    "text": "Libre",
+                                    "timestamp": now_iso,
+                                    "from": {"id": "user_1", "username": "maryolaya76"},
+                                    "username": "maryolaya76",
+                                },
+                                {
+                                    "id": "c_already_replied",
+                                    "text": "Libre 🙌",
+                                    "timestamp": now_iso,
+                                    "from": {"id": "user_2", "username": "yaneri14"},
+                                    "username": "yaneri14",
+                                    "replies": {
+                                        "data": [
+                                            {
+                                                "id": "rep_1",
+                                                "from": {"id": bot_ctrl.settings.ig_user_id, "username": "nelhealthcoach"},
+                                            }
+                                        ]
+                                    },
+                                },
+                            ]
+                        },
+                    )
+                raise AssertionError(f"Unexpected GET: {url}")
+
+            async def _mock_post(url: str, json: dict | None = None, data: dict | None = None, **kwargs):
+                if url.endswith("/messages"):
+                    sent_dm_payloads.append(dict(json or {}))
+                    return self._resp(200, {"message_id": "m_1"})
+                if url.endswith("/replies"):
+                    sent_reply_payloads.append(dict(data or {}))
+                    return self._resp(200, {"id": "r_1"})
+                raise AssertionError(f"Unexpected POST: {url}")
+
+            mock_client = MagicMock()
+            mock_client.get = AsyncMock(side_effect=_mock_get)
+            mock_client.post = AsyncMock(side_effect=_mock_post)
+            mock_client_cm = MagicMock()
+            mock_client_cm.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client_cm.__aexit__ = AsyncMock(return_value=False)
+
+            with patch("telegram_bot.fetch_recent_instagram_media", return_value=[]), patch(
+                "meta_publisher.httpx.AsyncClient", return_value=mock_client_cm
+            ), patch("instagram_webhook.httpx.AsyncClient", return_value=mock_client_cm):
+                processed = await bot_ctrl.poll_instagram_comments()
+
+            self.assertEqual(processed, 1)
+            self.assertEqual(len(sent_dm_payloads), 1)
+            self.assertEqual(sent_dm_payloads[0]["recipient"]["comment_id"], "c_unanswered")
+            self.assertEqual(len(sent_reply_payloads), 1)
+            self.assertTrue(is_comment_processed("c_unanswered", bot_ctrl.settings.state_file_path))
+            self.assertFalse(is_comment_processed("c_already_replied", bot_ctrl.settings.state_file_path))
+
+    async def test_cmd_republicar_reopens_published_post(self) -> None:
+        from drive_service import load_state, mark_file_state, mark_guideline_header_published
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            mark_file_state(
+                "fid_pub_1",
+                "PUBLISHED",
+                {
+                    "name": "03. Caminar y quemar grasa.mp4",
+                    "doc_header": "2. Caminar y quemar grasa",
+                    "month_folder_id": "month_12",
+                    "published_at": "2026-12-04T11:31:47+00:00",
+                },
+                bot_ctrl.settings.state_file_path,
+            )
+            mark_guideline_header_published(
+                "2. Caminar y quemar grasa",
+                "month_12",
+                "fid_pub_1",
+                bot_ctrl.settings.state_file_path,
+            )
+
+            msg = MagicMock()
+            msg.reply_text = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                effective_message=msg,
+            )
+            await bot_ctrl.cmd_republicar(upd, SimpleNamespace())
+
+            markup = msg.reply_text.call_args.kwargs["reply_markup"]
+            cb = markup.inline_keyboard[0][0].callback_data
+            self.assertTrue(cb.startswith("reopen_pub:"))
+
+            query = MagicMock()
+            query.data = cb
+            query.answer = AsyncMock()
+            query.edit_message_text = AsyncMock()
+            upd_cb = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel"),
+                callback_query=query,
+            )
+            with patch("telegram_bot.unmark_entry_published_in_monthly_doc", return_value="docs_api"), patch(
+                "telegram_bot.clear_drive_file_published"
+            ):
+                await bot_ctrl.handle_callback(upd_cb, SimpleNamespace())
+
+            st = load_state(bot_ctrl.settings.state_file_path)
+            self.assertEqual(st["files"]["fid_pub_1"]["status"], "ALREADY_IN_GUIDELINES")
+            self.assertEqual(st["published_guideline_headers"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

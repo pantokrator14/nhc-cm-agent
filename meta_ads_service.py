@@ -18,6 +18,11 @@ DEFAULT_ADS_COUNTRIES = ["US", "MX", "CO", "ES", "AR", "CL", "DO", "VE"]
 DEFAULT_SAVED_AUDIENCE_NAME = "mujeres"
 DEFAULT_IG_POSITIONS = ("stream", "reels", "story")
 DEPRECATED_IG_POSITIONS = {"explore", "explore_home"}
+EU_DSA_COUNTRIES = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR",
+    "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL",
+    "PL", "PT", "RO", "SK", "SI", "ES", "SE", "IS", "LI", "NO",
+}
 
 
 class MetaAdsError(RuntimeError):
@@ -57,11 +62,11 @@ async def list_accessible_ad_accounts(access_token: str) -> list[dict[str, Any]]
         return list(response.json().get("data", []))
 
 
-async def _resolve_facebook_page_id(
+async def _resolve_facebook_page_info(
     client: httpx.AsyncClient,
     access_token: str,
     ig_user_id: str,
-) -> str:
+) -> tuple[str, str]:
     response = await client.get(
         f"{GRAPH_API_BASE_URL}/me/accounts",
         params={
@@ -78,13 +83,31 @@ async def _resolve_facebook_page_id(
     for page in pages:
         ig_acc = page.get("instagram_business_account") or {}
         if str(ig_acc.get("id", "")) == str(ig_user_id):
-            return str(page["id"])
+            return str(page["id"]), str(page.get("name", "")).strip()
 
     if pages:
-        return str(pages[0]["id"])
+        return str(pages[0]["id"]), str(pages[0].get("name", "")).strip()
     raise MetaAdsError(
         "No se encontró ninguna Página de Facebook vinculada a IG_USER_ID para crear el AdCreative."
     )
+
+
+async def _resolve_facebook_page_id(
+    client: httpx.AsyncClient,
+    access_token: str,
+    ig_user_id: str,
+) -> str:
+    page_id, _ = await _resolve_facebook_page_info(client, access_token, ig_user_id)
+    return page_id
+
+
+def _requires_dsa_fields(targeting: dict[str, Any]) -> bool:
+    """Return True if targeting includes EU/EEA countries requiring `dsa_beneficiary`/`dsa_payor`."""
+    geo = targeting.get("geo_locations") if isinstance(targeting, dict) else {}
+    if not isinstance(geo, dict):
+        return False
+    countries = geo.get("countries") or []
+    return any(str(c).strip().upper() in EU_DSA_COUNTRIES for c in countries)
 
 
 async def _check_boost_eligibility(
@@ -332,6 +355,8 @@ async def promote_instagram_post(
     duration_days: int,
     target_link: str = "",
     saved_audience_name: str = DEFAULT_SAVED_AUDIENCE_NAME,
+    dsa_beneficiary: str = "",
+    dsa_payor: str = "",
 ) -> MetaAdResult:
     """Create Campaign -> AdSet (using saved audience + account card) -> AdCreative -> Ad in Meta Ads."""
     normalized_act = (
@@ -355,7 +380,9 @@ async def promote_instagram_post(
             saved_audience_name,
             access_token,
         )
-        page_id = await _resolve_facebook_page_id(client, access_token, ig_user_id)
+        page_id, page_name = await _resolve_facebook_page_info(client, access_token, ig_user_id)
+        resolved_beneficiary = (dsa_beneficiary or page_name or "NELHEALTHCOACH").strip()
+        resolved_payor = (dsa_payor or resolved_beneficiary).strip()
 
         # 1. Campaign
         camp_resp = await client.post(
@@ -391,14 +418,34 @@ async def promote_instagram_post(
             "status": "ACTIVE",
             "access_token": access_token,
         }
+        if _requires_dsa_fields(targeting):
+            adset_payload["dsa_beneficiary"] = resolved_beneficiary
+            adset_payload["dsa_payor"] = resolved_payor
+
         adset_resp = await client.post(
             f"{GRAPH_API_BASE_URL}/{normalized_act}/adsets",
             data=adset_payload,
         )
         if adset_resp.is_error:
             first_err = _extract_meta_error(adset_resp)
+            if (
+                "3858081" in first_err or "anunciante" in first_err.lower() or "beneficiary" in first_err.lower()
+            ) and "dsa_beneficiary" not in adset_payload:
+                logger.warning(
+                    "Meta exigió dsa_beneficiary/dsa_payor (%s); reintentando con '%s'.",
+                    first_err,
+                    resolved_beneficiary,
+                )
+                adset_payload["dsa_beneficiary"] = resolved_beneficiary
+                adset_payload["dsa_payor"] = resolved_payor
+                adset_resp = await client.post(
+                    f"{GRAPH_API_BASE_URL}/{normalized_act}/adsets",
+                    data=adset_payload,
+                )
+                if adset_resp.is_error:
+                    first_err = _extract_meta_error(adset_resp)
             minimal_targeting = _minimal_ig_targeting_from(targeting)
-            if minimal_targeting != targeting:
+            if adset_resp.is_error and minimal_targeting != targeting:
                 logger.warning(
                     "Meta rechazó AdSet con targeting completo (%s); reintentando con targeting demográfico limpio.",
                     first_err,

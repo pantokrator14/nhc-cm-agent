@@ -404,6 +404,8 @@ def _empty_state() -> dict[str, Any]:
         "dm_learning_memory": {"examples": []},
         "resource_files": {},
         "rollover_months": {},
+        "guideline_snapshots": {},
+        "manual_guideline_changes": [],
     }
 
 
@@ -454,6 +456,16 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
             data["rollover_months"]
             if isinstance(data.get("rollover_months"), dict)
             else {}
+        ),
+        "guideline_snapshots": (
+            data["guideline_snapshots"]
+            if isinstance(data.get("guideline_snapshots"), dict)
+            else {}
+        ),
+        "manual_guideline_changes": (
+            list(data["manual_guideline_changes"])
+            if isinstance(data.get("manual_guideline_changes"), list)
+            else []
         ),
     }
 
@@ -557,6 +569,31 @@ def mark_guideline_header_published(
             "marked_at": datetime.now(timezone.utc).isoformat(),
         }
         _save_state_unlocked(state, path)
+
+
+def unmark_guideline_header_published(
+    doc_header: str,
+    state_path: Path | str | None = None,
+) -> bool:
+    """Remove a guideline header from `published_guideline_headers` so it can be republished."""
+    key = _normalize_match_text(_strip_published_marker(doc_header))
+    if not key:
+        return False
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return False
+        pub_map = state.get("published_guideline_headers", {})
+        removed = False
+        for k in list(pub_map.keys()):
+            if _normalize_match_text(_strip_published_marker(k)) == key:
+                pub_map.pop(k, None)
+                removed = True
+        if removed:
+            _save_state_unlocked(state, path)
+        return removed
 
 
 def get_tiktok_auth_state(state_path: Path | str | None = None) -> dict[str, Any]:
@@ -967,6 +1004,204 @@ def mark_comment_processed(
             "processed_at": datetime.now(timezone.utc).isoformat(),
         }
         _save_state_unlocked(state, path)
+
+
+def get_guideline_month_snapshot(
+    month_folder_id: str,
+    state_path: Path | str | None = None,
+) -> dict[str, dict[str, Any]] | None:
+    """Return stored entry snapshots for `month_folder_id`, or None if never initialized."""
+    state = load_state(state_path)
+    snaps = state.get("guideline_snapshots", {})
+    month_rec = snaps.get(str(month_folder_id))
+    if not isinstance(month_rec, dict):
+        return None
+    entries = month_rec.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    return {str(k): dict(v) for k, v in entries.items() if isinstance(v, dict)}
+
+
+def save_guideline_month_snapshot(
+    month_folder_id: str,
+    entries: list[GuidelineEntry],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist normalized snapshots for all entries currently in the monthly `Pautas` doc."""
+    path = _get_state_path(state_path)
+    entries_map: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        snap = guideline_entry_snapshot(entry)
+        entries_map[snap["header_key"]] = snap
+
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        state["guideline_snapshots"][str(month_folder_id)] = {
+            "entries": entries_map,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save_state_unlocked(state, path)
+
+
+def upsert_guideline_entry_snapshot(
+    month_folder_id: str,
+    entry: GuidelineEntry,
+    state_path: Path | str | None = None,
+    *,
+    baseline_entries: list[GuidelineEntry] | None = None,
+) -> None:
+    """Update one entry's snapshot after a bot-initiated Doc write (prevents false manual alerts)."""
+    path = _get_state_path(state_path)
+    snap = guideline_entry_snapshot(entry)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        snaps = state["guideline_snapshots"]
+        month_key = str(month_folder_id)
+        month_rec = snaps.get(month_key)
+        if not isinstance(month_rec, dict) or not isinstance(month_rec.get("entries"), dict):
+            base_map: dict[str, dict[str, Any]] = {}
+            for base_entry in baseline_entries or []:
+                b_snap = guideline_entry_snapshot(base_entry)
+                base_map[b_snap["header_key"]] = b_snap
+            month_rec = {"entries": base_map}
+        month_rec["entries"][snap["header_key"]] = snap
+        month_rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        snaps[month_key] = month_rec
+        _save_state_unlocked(state, path)
+
+
+def mark_guideline_snapshot_published(
+    month_folder_id: str,
+    header: str,
+    state_path: Path | str | None = None,
+) -> None:
+    """Mark an entry snapshot as `[PUBLICADO]` after the bot marks the Doc itself."""
+    path = _get_state_path(state_path)
+    h_key = _normalize_match_text(_strip_published_marker(header))
+    if not month_folder_id or not h_key:
+        return
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return
+        month_rec = state.get("guideline_snapshots", {}).get(str(month_folder_id))
+        if not isinstance(month_rec, dict) or not isinstance(month_rec.get("entries"), dict):
+            return
+        snap = month_rec["entries"].get(h_key)
+        if not isinstance(snap, dict):
+            return
+        snap = dict(snap)
+        snap["is_marked_published"] = True
+        if "[PUBLICADO]" not in str(snap.get("header", "")).upper():
+            snap["header"] = f"{snap.get('header', header)} [PUBLICADO]".strip()
+        snap["fingerprint"] = _compute_snapshot_fingerprint(snap)
+        month_rec["entries"][h_key] = snap
+        month_rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _save_state_unlocked(state, path)
+
+
+def unmark_guideline_snapshot_published(
+    month_folder_id: str,
+    header: str,
+    state_path: Path | str | None = None,
+) -> None:
+    """Clear `[PUBLICADO]` on an entry snapshot when reopening a post for republication."""
+    path = _get_state_path(state_path)
+    h_key = _normalize_match_text(_strip_published_marker(header))
+    if not month_folder_id or not h_key:
+        return
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return
+        month_rec = state.get("guideline_snapshots", {}).get(str(month_folder_id))
+        if not isinstance(month_rec, dict) or not isinstance(month_rec.get("entries"), dict):
+            return
+        snap = month_rec["entries"].get(h_key)
+        if not isinstance(snap, dict):
+            return
+        snap = dict(snap)
+        snap["is_marked_published"] = False
+        snap["header"] = _strip_published_marker(str(snap.get("header", header)))
+        snap["fingerprint"] = _compute_snapshot_fingerprint(snap)
+        month_rec["entries"][h_key] = snap
+        month_rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _save_state_unlocked(state, path)
+
+
+def record_manual_guideline_change(
+    record: dict[str, Any],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist a manual Doc edit record in `state.json` (most recent 40 entries)."""
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        history = list(state.get("manual_guideline_changes") or [])
+        history.append(dict(record))
+        state["manual_guideline_changes"] = history[-40:]
+        _save_state_unlocked(state, path)
+
+
+def get_recent_manual_guideline_changes(
+    month_folder_id: str = "",
+    limit: int = 8,
+    state_path: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return recent manual changes detected in `Pautas`, optionally filtered by month."""
+    state = load_state(state_path)
+    items = [
+        dict(r)
+        for r in (state.get("manual_guideline_changes") or [])
+        if isinstance(r, dict)
+        and (not month_folder_id or str(r.get("month_folder_id", "")) == str(month_folder_id))
+    ]
+    return items[-max(1, limit) :]
+
+
+def format_manual_guideline_changes_context(
+    month_folder_id: str = "",
+    limit: int = 6,
+    state_path: Path | str | None = None,
+) -> str:
+    """Format recent manual edits in `Pautas` as context for subsequent proposals."""
+    changes = get_recent_manual_guideline_changes(
+        month_folder_id=month_folder_id,
+        limit=limit,
+        state_path=state_path,
+    )
+    if not changes:
+        return ""
+    lines = [
+        "=== CAMBIOS MANUALES DETECTADOS EN EL DOCUMENTO PAUTAS ===",
+        "Nota operativa: El equipo editó manualmente el documento Pautas en Google Docs; respeta estos cambios en las siguientes propuestas:",
+    ]
+    for item in changes:
+        header = str(item.get("header", "Pauta"))
+        ctype = str(item.get("change_type", "modified"))
+        fields = ", ".join(str(f) for f in (item.get("changed_fields") or []))
+        when = str(item.get("detected_at_local", item.get("detected_at", "")))
+        fname = str(item.get("file_name", ""))
+        file_note = f" (archivo: {fname})" if fname else ""
+        if ctype == "added":
+            lines.append(f"- [{when}] Agregada manualmente: {header}{file_note}")
+        elif ctype == "removed":
+            lines.append(f"- [{when}] Eliminada manualmente del Doc: {header}{file_note}")
+        else:
+            detail = f" — campos modificados: {fields}" if fields else ""
+            lines.append(f"- [{when}] Modificada manualmente: {header}{file_note}{detail}")
+    return "\n".join(lines)
 
 
 def _is_supported_media(file_meta: dict[str, Any]) -> bool:
@@ -1464,6 +1699,30 @@ def mark_drive_file_published(
     except HttpError as exc:
         logger.warning(
             "No se pudo escribir appProperties en Drive para file_id=%s (se mantiene respaldo en state.json): %s",
+            file_id,
+            exc,
+        )
+
+
+def clear_drive_file_published(
+    file_id: str,
+    credentials_path: Path | str | None = None,
+) -> None:
+    """Clear `appProperties.status` on a Drive file so it can be republished."""
+    try:
+        service = _get_drive_client(credentials_path)
+        _execute_with_retry(
+            service.files().update(
+                fileId=file_id,
+                body={"appProperties": {"status": ""}},
+                fields="id, appProperties",
+                supportsAllDrives=True,
+            ),
+            f"clear_drive_file_published({file_id})",
+        )
+    except HttpError as exc:
+        logger.warning(
+            "No se pudo limpiar appProperties en Drive para file_id=%s: %s",
             file_id,
             exc,
         )
@@ -2584,6 +2843,97 @@ def parse_guidelines_entries(
     return entries
 
 
+def _compute_snapshot_fingerprint(snap: dict[str, Any]) -> str:
+    payload = {
+        "header_key": snap.get("header_key", ""),
+        "fecha_raw": snap.get("fecha_raw", ""),
+        "horario_raw": snap.get("horario_raw", ""),
+        "ads_raw": snap.get("ads_raw", ""),
+        "promote_in_ads": bool(snap.get("promote_in_ads", False)),
+        "ads_daily_budget_usd": float(snap.get("ads_daily_budget_usd", 0.0)),
+        "ads_duration_days": int(snap.get("ads_duration_days", 0)),
+        "hook_title": snap.get("hook_title", ""),
+        "caption": snap.get("caption", ""),
+        "hashtags": snap.get("hashtags", ""),
+        "has_keyword_cta": bool(snap.get("has_keyword_cta", False)),
+        "keyword": snap.get("keyword", ""),
+        "target_link": snap.get("target_link", ""),
+        "dm_message": snap.get("dm_message", ""),
+        "public_reply_text": snap.get("public_reply_text", ""),
+        "is_marked_published": bool(snap.get("is_marked_published", False)),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def guideline_entry_snapshot(entry: GuidelineEntry) -> dict[str, Any]:
+    """Build a normalized comparable snapshot for a `GuidelineEntry`."""
+    header_clean = _strip_published_marker(entry.header)
+    snap: dict[str, Any] = {
+        "header": entry.header.strip(),
+        "header_key": _normalize_match_text(header_clean),
+        "short_title": entry.short_title.strip(),
+        "fecha_raw": entry.fecha_raw.strip(),
+        "horario_raw": entry.horario_raw.strip(),
+        "scheduled_iso": entry.scheduled_dt.isoformat() if entry.scheduled_dt else "",
+        "ads_raw": entry.ads_raw.strip(),
+        "promote_in_ads": bool(entry.promote_in_ads),
+        "ads_daily_budget_usd": float(entry.ads_daily_budget_usd),
+        "ads_duration_days": int(entry.ads_duration_days),
+        "hook_title": entry.hook_title.strip(),
+        "caption": entry.caption.strip(),
+        "hashtags": " ".join(entry.hashtags.split()),
+        "has_keyword_cta": bool(entry.has_keyword_cta),
+        "keyword": entry.keyword.strip().upper(),
+        "target_link": entry.target_link.strip(),
+        "dm_message": entry.dm_message.strip(),
+        "public_reply_text": entry.public_reply_text.strip(),
+        "is_marked_published": bool(entry.is_marked_published),
+    }
+    snap["fingerprint"] = _compute_snapshot_fingerprint(snap)
+    return snap
+
+
+def diff_guideline_snapshots(
+    old_snap: dict[str, Any],
+    new_snap: dict[str, Any],
+) -> list[str]:
+    """Return human-readable names of fields that changed between two guideline snapshots."""
+    changed: list[str] = []
+    if str(old_snap.get("fecha_raw", "")) != str(new_snap.get("fecha_raw", "")):
+        changed.append("Fecha")
+    if str(old_snap.get("horario_raw", "")) != str(new_snap.get("horario_raw", "")):
+        changed.append("Horario")
+    if (
+        str(old_snap.get("ads_raw", "")) != str(new_snap.get("ads_raw", ""))
+        or bool(old_snap.get("promote_in_ads")) != bool(new_snap.get("promote_in_ads"))
+        or float(old_snap.get("ads_daily_budget_usd", 0.0))
+        != float(new_snap.get("ads_daily_budget_usd", 0.0))
+        or int(old_snap.get("ads_duration_days", 0))
+        != int(new_snap.get("ads_duration_days", 0))
+    ):
+        changed.append("Meta Ads")
+    if str(old_snap.get("hook_title", "")) != str(new_snap.get("hook_title", "")):
+        changed.append("Título / Gancho")
+    if str(old_snap.get("caption", "")) != str(new_snap.get("caption", "")):
+        changed.append("Caption")
+    if str(old_snap.get("hashtags", "")) != str(new_snap.get("hashtags", "")):
+        changed.append("Hashtags")
+    if (
+        bool(old_snap.get("has_keyword_cta")) != bool(new_snap.get("has_keyword_cta"))
+        or str(old_snap.get("keyword", "")) != str(new_snap.get("keyword", ""))
+        or str(old_snap.get("target_link", "")) != str(new_snap.get("target_link", ""))
+    ):
+        changed.append("DM automático")
+    if str(old_snap.get("dm_message", "")) != str(new_snap.get("dm_message", "")):
+        changed.append("Mensaje DM")
+    if str(old_snap.get("public_reply_text", "")) != str(new_snap.get("public_reply_text", "")):
+        changed.append("Respuesta pública")
+    if bool(old_snap.get("is_marked_published")) != bool(new_snap.get("is_marked_published")):
+        changed.append("Estado [PUBLICADO]")
+    return changed
+
+
 def _stem_tokens(text: str) -> set[str]:
     norm = _normalize_match_text(text)
     norm = re.sub(r"^\d+[\.\-\s:]*", "", norm)
@@ -3081,6 +3431,143 @@ def mark_entry_published_in_monthly_doc(
     except HttpError as drive_exc:
         raise DriveServiceError(
             f"Error marcando [PUBLICADO] en Doc {doc_id} vía Drive HTML: {drive_exc}"
+        ) from drive_exc
+
+
+def unmark_entry_published_in_monthly_doc(
+    month_folder_id: str,
+    target_header: str,
+    credentials_path: Path | str | None = None,
+) -> str:
+    """Remove `[PUBLICADO]`/`[PUBLISHED]` from a target entry header in the monthly `Pautas` Doc."""
+    clean_target = _strip_published_marker(target_header)
+    if not clean_target or not month_folder_id:
+        return "skipped"
+
+    doc_meta = get_monthly_doc_metadata(month_folder_id, credentials_path=credentials_path)
+    if not doc_meta:
+        return "no_doc"
+
+    doc_id = str(doc_meta["id"])
+    norm_target = _normalize_match_text(clean_target)
+
+    try:
+        docs_service = _get_docs_client(credentials_path)
+        doc = _execute_with_retry(
+            docs_service.documents().get(documentId=doc_id),
+            f"docs_get_for_unmark_pub({doc_id})",
+        )
+        content = doc.get("body", {}).get("content", [])
+        paragraphs: list[tuple[int, int, str]] = []
+        for elem in content:
+            para = elem.get("paragraph")
+            if not para:
+                continue
+            start_i = int(elem.get("startIndex", 0))
+            end_i = int(elem.get("endIndex", 0))
+            raw_text = "".join(
+                el.get("textRun", {}).get("content", "")
+                for el in para.get("elements", [])
+            )
+            paragraphs.append((start_i, end_i, raw_text))
+
+        search_from = 0
+        for idx, (_, _, raw_t) in enumerate(paragraphs):
+            if re.match(r"^===\s*PAUTAS DEL MES\b", raw_t.strip(), re.IGNORECASE):
+                search_from = idx + 1
+                break
+
+        found_para: tuple[int, int, str] | None = None
+        for para_info in paragraphs[search_from:]:
+            stripped = para_info[2].strip()
+            if _normalize_match_text(_strip_published_marker(stripped)) == norm_target:
+                found_para = para_info
+                break
+
+        if found_para is None:
+            return "not_found"
+
+        start_i, _, raw_t = found_para
+        tag_match = _PUBLISHED_HEADER_TAG_RE.search(raw_t)
+        if not tag_match:
+            return "not_marked"
+
+        del_start = start_i + tag_match.start()
+        del_end = start_i + tag_match.end()
+        # Preserve one space if the tag sat between two words; otherwise trim trailing space.
+        before = raw_t[: tag_match.start()]
+        after = raw_t[tag_match.end() :]
+        if before.endswith(" ") or not after.strip():
+            del_start = start_i + tag_match.start()
+        _execute_with_retry(
+            docs_service.documents().batchUpdate(
+                documentId=doc_id,
+                body={
+                    "requests": [
+                        {
+                            "deleteContentRange": {
+                                "range": {
+                                    "startIndex": del_start,
+                                    "endIndex": del_end,
+                                }
+                            }
+                        }
+                    ]
+                },
+            ),
+            f"docs_unmark_published({doc_id})",
+        )
+        logger.info("Marca [PUBLICADO] removida de '%s' en Google Doc %s.", clean_target, doc_id)
+        return "docs_api"
+    except HttpError as docs_exc:
+        if docs_exc.resp.status not in {403, 404}:
+            raise DriveServiceError(
+                f"Error removiendo [PUBLICADO] en Doc {doc_id} para '{clean_target}': {docs_exc}"
+            ) from docs_exc
+
+    try:
+        drive_service = _get_drive_client(credentials_path)
+        html_bytes: bytes = _execute_with_retry(
+            drive_service.files().export(fileId=doc_id, mimeType="text/html"),
+            f"export_html_unmark_pub({doc_id})",
+        )
+        current_html = html_bytes.decode("utf-8")
+        p_matches = list(re.finditer(r"(<p\b[^>]*>)(.*?)(</p>)", current_html, flags=re.DOTALL | re.IGNORECASE))
+        search_from = 0
+        for idx, m in enumerate(p_matches):
+            ptext = html_lib.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+            if re.match(r"^===\s*PAUTAS DEL MES\b", ptext, re.IGNORECASE):
+                search_from = idx + 1
+                break
+
+        target_match = None
+        for m in p_matches[search_from:]:
+            ptext = html_lib.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+            if _normalize_match_text(_strip_published_marker(ptext)) == norm_target:
+                target_match = m
+                break
+
+        if target_match is None:
+            return "not_found"
+        cleaned_inner = _PUBLISHED_HEADER_TAG_RE.sub("", target_match.group(2))
+        if cleaned_inner == target_match.group(2):
+            return "not_marked"
+
+        updated_html = current_html[: target_match.start(2)] + cleaned_inner + current_html[target_match.end(2) :]
+        media = MediaInMemoryUpload(updated_html.encode("utf-8"), mimetype="text/html", resumable=False)
+        _execute_with_retry(
+            drive_service.files().update(
+                fileId=doc_id,
+                media_body=media,
+                fields="id, name",
+                supportsAllDrives=True,
+            ),
+            f"drive_html_unmark_pub({doc_id})",
+        )
+        return "drive_html_fallback"
+    except HttpError as drive_exc:
+        raise DriveServiceError(
+            f"Error removiendo [PUBLICADO] en Doc {doc_id} vía Drive HTML: {drive_exc}"
         ) from drive_exc
 
 

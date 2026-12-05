@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -29,13 +30,19 @@ logger = logging.getLogger(__name__)
 _INFLIGHT_COMMENT_IDS: set[str] = set()
 
 
+def _strip_accents_upper(text: str) -> str:
+    nfd = unicodedata.normalize("NFD", text or "")
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return no_marks.upper()
+
+
 def _keyword_matches(keyword: str, comment_text: str) -> bool:
-    normalized_keyword = keyword.strip().upper()
+    normalized_keyword = _strip_accents_upper(keyword.strip())
     if not normalized_keyword:
         return False
 
-    normalized_text = comment_text.upper()
-    if re.fullmatch(r"[\wáéíóúüñÁÉÍÓÚÜÑ]+", normalized_keyword):
+    normalized_text = _strip_accents_upper(comment_text)
+    if re.fullmatch(r"[\w]+", normalized_keyword):
         pattern = rf"(?<!\w){re.escape(normalized_keyword)}(?!\w)"
         return re.search(pattern, normalized_text) is not None
     return normalized_keyword in normalized_text
