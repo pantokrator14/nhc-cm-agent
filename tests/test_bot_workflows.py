@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -1647,7 +1648,7 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(clear_tiktok_weekly_captures("2026-12-W1", state_path), 1)
 
-    async def test_handle_admin_media_capture_accepts_album_and_rejects_non_analytics(self) -> None:
+    async def test_handle_admin_media_capture_batches_album_dedups_and_rejects_non_analytics(self) -> None:
         from drive_service import get_tiktok_weekly_snapshots
         from gemini_agent import (
             TikTokCaptureAccountMetrics,
@@ -1657,14 +1658,26 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl.capture_batch_delay_seconds = 0.02
             bot_ctrl._get_reference_now = MagicMock(
                 return_value=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
             )
 
-            tg_file = MagicMock()
-            tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"fake-jpg-bytes"))
+            file_bytes_map = {
+                "f_bad": bytearray(b"breakfast-photo"),
+                "f_1": bytearray(b"tiktok-screenshot-1"),
+                "f_2": bytearray(b"tiktok-screenshot-2"),
+                "f_dup": bytearray(b"tiktok-screenshot-1"),
+            }
+
+            async def _fake_get_file(fid: str):
+                f = MagicMock()
+                f.download_as_bytearray = AsyncMock(return_value=file_bytes_map[fid])
+                return f
+
             bot = MagicMock()
-            bot.get_file = AsyncMock(return_value=tg_file)
+            bot.get_file = AsyncMock(side_effect=_fake_get_file)
+            bot.send_message = AsyncMock()
             ctx = SimpleNamespace(bot=bot)
 
             # 1) Non-TikTok image should be rejected and not saved
@@ -1688,14 +1701,15 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
             )
             with patch("telegram_bot.extract_tiktok_stats_from_image", return_value=non_tt):
                 await bot_ctrl.handle_admin_media_capture(upd_bad, ctx)
+                await asyncio.sleep(0.08)
 
-            self.assertIn("no parece un capture", status_bad.edit_text.call_args.args[0])
+            self.assertIn("no parecen captures de estadísticas", status_bad.edit_text.call_args_list[-1].args[0])
             self.assertEqual(
                 get_tiktok_weekly_snapshots("2026-12-W2", bot_ctrl.settings.state_file_path),
                 {},
             )
 
-            # 2) Album with "semana pasada" in first photo assigns both photos to W1 (30/11-06/12 -> Dec W1)
+            # 2) Album + duplicate photo sent together -> ONE consolidated summary message!
             valid_tt = TikTokCaptureExtraction(
                 is_tiktok_analytics=True,
                 screen_type="overview",
@@ -1705,68 +1719,77 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
                 raw_summary="5,400 vistas totales y 320 me gusta en los últimos 7 días.",
             )
 
-            status_1 = MagicMock()
-            status_1.edit_text = AsyncMock()
-            msg_1 = MagicMock()
-            msg_1.photo = [SimpleNamespace(file_id="f_1")]
-            msg_1.document = None
-            msg_1.caption = "semana pasada"
-            msg_1.media_group_id = "alb_99"
-            msg_1.reply_text = AsyncMock(return_value=status_1)
-            upd_1 = SimpleNamespace(
-                effective_chat=SimpleNamespace(id=1001),
-                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
-                effective_message=msg_1,
-            )
+            status_batch = MagicMock()
+            status_batch.edit_text = AsyncMock()
 
-            status_2 = MagicMock()
-            status_2.edit_text = AsyncMock()
-            msg_2 = MagicMock()
-            msg_2.photo = [SimpleNamespace(file_id="f_2")]
-            msg_2.document = None
-            msg_2.caption = ""
-            msg_2.media_group_id = "alb_99"
-            msg_2.reply_text = AsyncMock(return_value=status_2)
-            upd_2 = SimpleNamespace(
-                effective_chat=SimpleNamespace(id=1001),
-                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
-                effective_message=msg_2,
-            )
+            def _make_photo_update(fid: str, caption: str = "", mg_id: str | None = "alb_99"):
+                msg = MagicMock()
+                msg.photo = [SimpleNamespace(file_id=fid)]
+                msg.document = None
+                msg.caption = caption
+                msg.media_group_id = mg_id
+                msg.reply_text = AsyncMock(return_value=status_batch)
+                return SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=1001),
+                    effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                    effective_message=msg,
+                ), msg
+
+            upd_1, msg_1 = _make_photo_update("f_1", caption="semana pasada")
+            upd_2, msg_2 = _make_photo_update("f_2", caption="")
+            upd_dup, msg_dup = _make_photo_update("f_dup", caption="", mg_id="alb_100")
 
             with patch("telegram_bot.extract_tiktok_stats_from_image", return_value=valid_tt):
                 await bot_ctrl.handle_admin_media_capture(upd_1, ctx)
                 await bot_ctrl.handle_admin_media_capture(upd_2, ctx)
+                await bot_ctrl.handle_admin_media_capture(upd_dup, ctx)
+                # Only the first message in the batch creates a status message
+                self.assertEqual(msg_1.reply_text.await_count, 1)
+                self.assertEqual(msg_2.reply_text.await_count, 0)
+                self.assertEqual(msg_dup.reply_text.await_count, 0)
+                await asyncio.sleep(0.08)
 
             w1_bucket = get_tiktok_weekly_snapshots("2026-12-W1", bot_ctrl.settings.state_file_path)
+            # 2 unique images saved, 1 duplicate skipped
             self.assertEqual(len(w1_bucket.get("captures", [])), 2)
-            self.assertIn("Captures acumulados en esa semana:</b> <b>2</b>", status_2.edit_text.call_args.args[0])
+            final_text = status_batch.edit_text.call_args_list[-1].args[0]
+            self.assertIn("Nuevos guardados en este lote:</b> <b>2</b>", final_text)
+            self.assertIn("duplicados omitidos", final_text)
+            self.assertIn("Total acumulado en Semana 1:</b> <b>2</b> capture(s)", final_text)
 
-    async def test_weekly_report_uses_saved_tiktok_captures_and_callback_updates_doc(self) -> None:
-        from drive_service import append_tiktok_weekly_capture, get_tiktok_weekly_snapshots
+    async def test_weekly_report_uses_saved_tiktok_captures_and_batch_move_callback(self) -> None:
+        from drive_service import append_tiktok_weekly_captures_batch, get_tiktok_weekly_snapshots
         from gemini_agent import WeeklyMetricsReport
 
         with tempfile.TemporaryDirectory() as tmpdir:
             bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
-            ref_dt = datetime(2026, 12, 6, 20, 0, tzinfo=timezone.utc)
             bot_ctrl._get_reference_now = MagicMock(return_value=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc))
 
-            append_tiktok_weekly_capture(
+            _, added_ids, _ = append_tiktok_weekly_captures_batch(
                 "2026-12-W2",
                 week_num=2,
                 year=2026,
                 month=12,
-                period_label="Semana 2",
-                capture_data={
-                    "capture_id": "mvcap1",
-                    "account_metrics": {"views": 8800, "likes": 510},
-                    "raw_summary": "8,800 vistas orgánicas.",
-                },
+                period_label="Semana 2 (07/12 al 13/12)",
+                captures_data=[
+                    {
+                        "capture_id": "mvcap1",
+                        "account_metrics": {"views": 8800, "likes": 510},
+                        "raw_summary": "8,800 vistas orgánicas.",
+                    },
+                    {
+                        "capture_id": "mvcap2",
+                        "account_metrics": {"comments": 44},
+                        "raw_summary": "44 comentarios.",
+                    },
+                ],
                 state_path=bot_ctrl.settings.state_file_path,
             )
+            bot_ctrl._capture_batch_ids["batch_ab"] = added_ids
 
-            # Move capture from W2 to W1 via callback (simulating user realizing it was last week)
+            # Move entire batch from W2 to W1 via tt_mvb_prev callback
             query = MagicMock()
-            query.data = "tt_mv_prev:2026-12-W2:mvcap1"
+            query.data = "tt_mvb_prev:2026-12-W2:batch_ab"
             query.answer = AsyncMock()
             query.edit_message_text = AsyncMock()
             query.message = MagicMock()
@@ -1777,7 +1800,8 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
                 callback_query=query,
             )
             await bot_ctrl.handle_callback(upd_mv, SimpleNamespace())
-            self.assertEqual(len(get_tiktok_weekly_snapshots("2026-12-W1", bot_ctrl.settings.state_file_path).get("captures", [])), 1)
+            self.assertEqual(get_tiktok_weekly_snapshots("2026-12-W2", bot_ctrl.settings.state_file_path), {})
+            self.assertEqual(len(get_tiktok_weekly_snapshots("2026-12-W1", bot_ctrl.settings.state_file_path).get("captures", [])), 2)
 
             # Now generate report via tt_report callback for 2026-12-W1
             captured_args: dict[str, Any] = {}
@@ -1815,12 +1839,12 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
 
             # Positional arg index 12 is tiktok_captures
             passed_captures = captured_args["args"][12]
-            self.assertEqual(len(passed_captures), 1)
+            self.assertEqual(len(passed_captures), 2)
             self.assertEqual(passed_captures[0]["account_metrics"]["views"], 8800)
 
             admin_text = mock_tg_bot.send_message.call_args_list[-1].kwargs["text"]
             self.assertIn("actualizado", admin_text)
-            self.assertIn("Captures de TikTok incluidos:</b> 1", admin_text)
+            self.assertIn("Captures de TikTok incluidos:</b> 2", admin_text)
 
 
 if __name__ == "__main__":

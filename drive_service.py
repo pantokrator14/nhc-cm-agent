@@ -4555,23 +4555,22 @@ def get_tiktok_weekly_snapshots(
     return dict(entry) if isinstance(entry, dict) else {}
 
 
-def append_tiktok_weekly_capture(
+def append_tiktok_weekly_captures_batch(
     week_key: str,
     *,
     week_num: int,
     year: int,
     month: int,
     period_label: str,
-    capture_data: dict[str, Any],
+    captures_data: list[dict[str, Any]],
     state_path: Path | str | None = None,
-) -> dict[str, Any]:
-    """Append an extracted TikTok screenshot capture to `week_key` in `state.json`."""
+) -> tuple[dict[str, Any], list[str], int]:
+    """Append a batch of extracted TikTok captures to `week_key`, deduplicating by `image_sha256`.
+
+    Returns `(updated_bucket, added_capture_ids, skipped_duplicates)`.
+    """
     path = _get_state_path(state_path)
     now_iso = datetime.now(timezone.utc).isoformat()
-    entry_data = dict(capture_data)
-    capture_id = str(entry_data.get("capture_id") or uuid.uuid4().hex[:8]).strip()
-    entry_data["capture_id"] = capture_id
-    entry_data.setdefault("captured_at", now_iso)
 
     with _STATE_LOCK:
         try:
@@ -4583,7 +4582,28 @@ def append_tiktok_weekly_capture(
         existing = snapshots.get(week_key)
         bucket = dict(existing) if isinstance(existing, dict) else {}
         captures = list(bucket.get("captures") or []) if isinstance(bucket.get("captures"), list) else []
-        captures.append(entry_data)
+
+        seen_hashes = {
+            str(item.get("image_sha256") or "").strip()
+            for item in captures
+            if isinstance(item, dict) and str(item.get("image_sha256") or "").strip()
+        }
+        added_ids: list[str] = []
+        skipped_duplicates = 0
+
+        for raw_item in captures_data:
+            entry_data = dict(raw_item)
+            img_hash = str(entry_data.get("image_sha256") or "").strip()
+            if img_hash and img_hash in seen_hashes:
+                skipped_duplicates += 1
+                continue
+            if img_hash:
+                seen_hashes.add(img_hash)
+            capture_id = str(entry_data.get("capture_id") or uuid.uuid4().hex[:8]).strip()
+            entry_data["capture_id"] = capture_id
+            entry_data.setdefault("captured_at", now_iso)
+            captures.append(entry_data)
+            added_ids.append(capture_id)
 
         bucket.update(
             {
@@ -4599,12 +4619,35 @@ def append_tiktok_weekly_capture(
         snapshots[week_key] = bucket
         state["tiktok_weekly_snapshots"] = snapshots
         _save_state_unlocked(state, path)
-        return dict(bucket)
+        return dict(bucket), added_ids, skipped_duplicates
 
 
-def move_tiktok_weekly_capture(
+def append_tiktok_weekly_capture(
+    week_key: str,
+    *,
+    week_num: int,
+    year: int,
+    month: int,
+    period_label: str,
+    capture_data: dict[str, Any],
+    state_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append an extracted TikTok screenshot capture to `week_key` in `state.json`."""
+    bucket, _, _ = append_tiktok_weekly_captures_batch(
+        week_key,
+        week_num=week_num,
+        year=year,
+        month=month,
+        period_label=period_label,
+        captures_data=[capture_data],
+        state_path=state_path,
+    )
+    return bucket
+
+
+def move_tiktok_weekly_captures_batch(
     source_week_key: str,
-    capture_id: str,
+    capture_ids: list[str],
     *,
     target_week_key: str,
     week_num: int,
@@ -4612,10 +4655,13 @@ def move_tiktok_weekly_capture(
     month: int,
     period_label: str,
     state_path: Path | str | None = None,
-) -> bool:
-    """Move a single TikTok capture from `source_week_key` to `target_week_key`."""
+) -> int:
+    """Move `capture_ids` from `source_week_key` to `target_week_key`; return count moved."""
+    target_set = {str(cid).strip() for cid in capture_ids if str(cid).strip()}
+    if not target_set:
+        return 0
     if source_week_key == target_week_key:
-        return True
+        return len(target_set)
     path = _get_state_path(state_path)
     now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -4623,23 +4669,23 @@ def move_tiktok_weekly_capture(
         try:
             state = _read_state_unlocked(path)
         except DriveServiceError:
-            return False
+            return 0
 
         snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
         src_bucket = snapshots.get(source_week_key)
         if not isinstance(src_bucket, dict):
-            return False
+            return 0
         src_captures = list(src_bucket.get("captures") or [])
-        moved_item: dict[str, Any] | None = None
+        moved_items: list[dict[str, Any]] = []
         remaining: list[dict[str, Any]] = []
         for item in src_captures:
-            if isinstance(item, dict) and str(item.get("capture_id", "")) == capture_id and moved_item is None:
-                moved_item = dict(item)
+            if isinstance(item, dict) and str(item.get("capture_id", "")) in target_set:
+                moved_items.append(dict(item))
             else:
                 remaining.append(item)
 
-        if moved_item is None:
-            return False
+        if not moved_items:
+            return 0
 
         if remaining:
             src_updated = dict(src_bucket)
@@ -4652,7 +4698,7 @@ def move_tiktok_weekly_capture(
         dst_existing = snapshots.get(target_week_key)
         dst_bucket = dict(dst_existing) if isinstance(dst_existing, dict) else {}
         dst_captures = list(dst_bucket.get("captures") or []) if isinstance(dst_bucket.get("captures"), list) else []
-        dst_captures.append(moved_item)
+        dst_captures.extend(moved_items)
         dst_bucket.update(
             {
                 "week_key": target_week_key,
@@ -4667,33 +4713,64 @@ def move_tiktok_weekly_capture(
         snapshots[target_week_key] = dst_bucket
         state["tiktok_weekly_snapshots"] = snapshots
         _save_state_unlocked(state, path)
-        return True
+        return len(moved_items)
 
 
-def remove_tiktok_weekly_capture(
-    week_key: str,
+def move_tiktok_weekly_capture(
+    source_week_key: str,
     capture_id: str,
+    *,
+    target_week_key: str,
+    week_num: int,
+    year: int,
+    month: int,
+    period_label: str,
     state_path: Path | str | None = None,
 ) -> bool:
-    """Remove a single TikTok capture by `capture_id` from `week_key`."""
+    """Move a single TikTok capture from `source_week_key` to `target_week_key`."""
+    return (
+        move_tiktok_weekly_captures_batch(
+            source_week_key,
+            [capture_id],
+            target_week_key=target_week_key,
+            week_num=week_num,
+            year=year,
+            month=month,
+            period_label=period_label,
+            state_path=state_path,
+        )
+        > 0
+    )
+
+
+def remove_tiktok_weekly_captures_batch(
+    week_key: str,
+    capture_ids: list[str],
+    state_path: Path | str | None = None,
+) -> int:
+    """Remove `capture_ids` from `week_key` and return how many were removed."""
+    target_set = {str(cid).strip() for cid in capture_ids if str(cid).strip()}
+    if not target_set:
+        return 0
     path = _get_state_path(state_path)
     now_iso = datetime.now(timezone.utc).isoformat()
     with _STATE_LOCK:
         try:
             state = _read_state_unlocked(path)
         except DriveServiceError:
-            return False
+            return 0
 
         snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
         bucket = snapshots.get(week_key)
         if not isinstance(bucket, dict):
-            return False
+            return 0
         captures = list(bucket.get("captures") or [])
         remaining = [
-            item for item in captures if not (isinstance(item, dict) and str(item.get("capture_id", "")) == capture_id)
+            item for item in captures if not (isinstance(item, dict) and str(item.get("capture_id", "")) in target_set)
         ]
-        if len(remaining) == len(captures):
-            return False
+        removed_count = len(captures) - len(remaining)
+        if removed_count <= 0:
+            return 0
 
         if remaining:
             updated = dict(bucket)
@@ -4704,7 +4781,16 @@ def remove_tiktok_weekly_capture(
             snapshots.pop(week_key, None)
         state["tiktok_weekly_snapshots"] = snapshots
         _save_state_unlocked(state, path)
-        return True
+        return removed_count
+
+
+def remove_tiktok_weekly_capture(
+    week_key: str,
+    capture_id: str,
+    state_path: Path | str | None = None,
+) -> bool:
+    """Remove a single TikTok capture by `capture_id` from `week_key`."""
+    return remove_tiktok_weekly_captures_batch(week_key, [capture_id], state_path=state_path) > 0
 
 
 def clear_tiktok_weekly_captures(

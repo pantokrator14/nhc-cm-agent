@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -46,6 +47,7 @@ from drive_service import (
     append_entry_to_monthly_doc,
     append_or_create_scripts_doc,
     append_tiktok_weekly_capture,
+    append_tiktok_weekly_captures_batch,
     check_google_oauth_token_health,
     clear_drive_file_published,
     clear_meta_auth_state,
@@ -88,12 +90,14 @@ from drive_service import (
     mark_guideline_header_published,
     mark_guideline_snapshot_published,
     move_tiktok_weekly_capture,
+    move_tiktok_weekly_captures_batch,
     parse_guidelines_entries,
     parse_tiktok_week_key,
     record_dm_learning_example,
     record_manual_guideline_change,
     remove_scheduled_session,
     remove_tiktok_weekly_capture,
+    remove_tiktok_weekly_captures_batch,
     rename_drive_file,
     resolve_metrics_reference_dt,
     revoke_public_permission,
@@ -191,6 +195,22 @@ class ProposalSession:
 
 
 @dataclass(slots=True)
+class CaptureBatch:
+    """In-memory debounce buffer grouping multiple TikTok screenshots sent together."""
+
+    batch_id: str
+    chat_id: int
+    target_dt: datetime
+    period_label: str
+    is_current_week: bool
+    has_explicit_week: bool
+    items: list[tuple[str, str, str, str | None]] = field(default_factory=list)
+    status_message: Any | None = None
+    last_status_edit: float = 0.0
+    flush_task: asyncio.Task[None] | None = None
+
+
+@dataclass(slots=True)
 class IgInteractionSession:
     """In-memory state for an incoming IG comment or DM awaiting admin approval."""
 
@@ -210,6 +230,22 @@ class IgInteractionSession:
     handled_by: str = ""
     sent_reply_text: str = ""
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass(slots=True)
+class CaptureBatch:
+    """In-memory debounce buffer grouping multiple TikTok screenshots sent together."""
+
+    batch_id: str
+    chat_id: int
+    target_dt: datetime
+    period_label: str
+    is_current_week: bool
+    has_explicit_week: bool
+    items: list[tuple[str, str, str, str | None]] = field(default_factory=list)
+    status_message: Any | None = None
+    last_status_edit: float = 0.0
+    flush_task: asyncio.Task[None] | None = None
 
 
 def _inspect_video_technical_specs(
@@ -555,6 +591,9 @@ class NelHealthCoachBot:
         self.notified_google_oauth_day: str = ""
         self.last_google_oauth_status: GoogleOAuthStatus | None = None
         self._media_group_week_cache: dict[str, tuple[datetime, str, float]] = {}
+        self._capture_batches: dict[int, CaptureBatch] = {}
+        self._capture_batch_ids: dict[str, list[str]] = {}
+        self.capture_batch_delay_seconds: float = 2.5
 
     def _serialize_session(self, session: ProposalSession) -> dict[str, Any]:
         return {
@@ -1423,7 +1462,10 @@ class NelHealthCoachBot:
         query = update.callback_query
         if query is None or not query.data:
             return
-        await query.answer()
+        try:
+            await query.answer()
+        except TelegramError as exc:
+            logger.debug("No se pudo responder callback_query (posiblemente expiró): %s", exc)
 
         if ":" not in query.data:
             return
@@ -1475,7 +1517,17 @@ class NelHealthCoachBot:
             await self._handle_republish_callback(update, query, target_id)
             return
 
-        if action in {"tt_report", "tt_mv_prev", "tt_mv_curr", "tt_del", "tt_clear", "tt_list"}:
+        if action in {
+            "tt_report",
+            "tt_mv_prev",
+            "tt_mv_curr",
+            "tt_mvb_prev",
+            "tt_mvb_curr",
+            "tt_del",
+            "tt_delb",
+            "tt_clear",
+            "tt_list",
+        }:
             await self._handle_tiktok_capture_callback(update, query, action, target_id)
             return
 
@@ -4274,8 +4326,8 @@ class NelHealthCoachBot:
         self,
         caption: str,
         media_group_id: str | None = None,
-    ) -> tuple[datetime, str, bool]:
-        """Resolve which week a TikTok stats screenshot belongs to (caption, album cache, or current week)."""
+    ) -> tuple[datetime, str, bool, bool]:
+        """Resolve target week for a TikTok stats screenshot; returns `(dt, label, is_current, explicit)`."""
         now = self._get_reference_now()
         current_key = format_tiktok_week_key(now)
         raw = caption.strip()
@@ -4311,58 +4363,67 @@ class NelHealthCoachBot:
         if explicit_dt is not None:
             if media_group_id:
                 self._media_group_week_cache[media_group_id] = (explicit_dt, explicit_label, now_mono)
-            return explicit_dt, explicit_label, format_tiktok_week_key(explicit_dt) == current_key
+            return explicit_dt, explicit_label, format_tiktok_week_key(explicit_dt) == current_key, True
 
         if media_group_id and media_group_id in self._media_group_week_cache:
             cached_dt, cached_label, _ = self._media_group_week_cache[media_group_id]
-            return cached_dt, cached_label, format_tiktok_week_key(cached_dt) == current_key
+            return cached_dt, cached_label, format_tiktok_week_key(cached_dt) == current_key, True
 
         target_dt, period_label = resolve_metrics_reference_dt([], now)
-        return target_dt, period_label, True
+        return target_dt, period_label, True, False
 
-    def _build_tiktok_capture_keyboard(
+    def _build_tiktok_batch_keyboard(
         self,
         *,
         week_key: str,
-        capture_id: str,
+        batch_id: str,
         is_current_week: bool,
+        has_saved: bool = True,
     ) -> InlineKeyboardMarkup:
         report_label = (
             "🔄 Actualizar informe de esta semana"
             if is_current_week
             else "🔄 Actualizar informe de esa semana"
         )
-        move_btn = (
-            InlineKeyboardButton(
-                "📅 Es de semana pasada",
-                callback_data=f"tt_mv_prev:{week_key}:{capture_id}",
+        rows: list[list[InlineKeyboardButton]] = [
+            [InlineKeyboardButton(report_label, callback_data=f"tt_report:{week_key}")]
+        ]
+        if has_saved and batch_id:
+            move_btn = (
+                InlineKeyboardButton(
+                    "📅 Mover lote a semana pasada",
+                    callback_data=f"tt_mvb_prev:{week_key}:{batch_id}",
+                )
+                if is_current_week
+                else InlineKeyboardButton(
+                    "📅 Mover lote a semana actual",
+                    callback_data=f"tt_mvb_curr:{week_key}:{batch_id}",
+                )
             )
-            if is_current_week
-            else InlineKeyboardButton(
-                "📅 Mover a semana actual",
-                callback_data=f"tt_mv_curr:{week_key}:{capture_id}",
-            )
-        )
-        return InlineKeyboardMarkup(
-            [
-                [InlineKeyboardButton(report_label, callback_data=f"tt_report:{week_key}")],
-                [move_btn],
+            rows.append([move_btn])
+            rows.append(
                 [
                     InlineKeyboardButton("📋 Ver captures", callback_data=f"tt_list:{week_key}"),
-                    InlineKeyboardButton("🗑️ Descartar", callback_data=f"tt_del:{week_key}:{capture_id}"),
-                ],
-            ]
-        )
+                    InlineKeyboardButton("🗑️ Descartar lote", callback_data=f"tt_delb:{week_key}:{batch_id}"),
+                ]
+            )
+        else:
+            rows.append([InlineKeyboardButton("📋 Ver captures", callback_data=f"tt_list:{week_key}")])
+        return InlineKeyboardMarkup(rows)
 
-    def _format_tiktok_capture_summary_html(
+    def _format_tiktok_batch_summary_html(
         self,
         *,
-        capture: dict[str, Any],
+        captures: list[dict[str, Any]],
         period_label: str,
         week_key: str,
-        total_captures: int,
+        total_week_captures: int,
+        new_saved_count: int | None = None,
+        skipped_duplicates: int = 0,
+        rejected_count: int = 0,
+        error_count: int = 0,
+        moved_count: int | None = None,
     ) -> str:
-        acc = capture.get("account_metrics") or {}
         metric_labels = (
             ("views", "Vistas"),
             ("profile_views", "Vistas de perfil"),
@@ -4374,16 +4435,31 @@ class NelHealthCoachBot:
             ("avg_watch_time", "Tiempo medio"),
             ("full_video_watched_pct", "Video completo"),
         )
+        merged_acc: dict[str, Any] = {}
+        seen_videos: dict[str, dict[str, Any]] = {}
+        for cap in captures:
+            acc = cap.get("account_metrics") or {}
+            for k, _ in metric_labels:
+                val = acc.get(k)
+                if val not in (None, "") and k not in merged_acc:
+                    merged_acc[k] = val
+            for vid in cap.get("videos") or []:
+                if not isinstance(vid, dict):
+                    continue
+                title = str(vid.get("title") or "").strip()
+                key = title.lower() or f"vid_{len(seen_videos)}"
+                if key not in seen_videos:
+                    seen_videos[key] = vid
+
         metric_parts: list[str] = []
         for field_key, label in metric_labels:
-            val = acc.get(field_key)
+            val = merged_acc.get(field_key)
             if val not in (None, ""):
                 formatted_val = f"{val:,}" if isinstance(val, int) else str(val)
                 metric_parts.append(f"• {label}: <b>{html.escape(formatted_val)}</b>")
 
-        videos = [v for v in (capture.get("videos") or []) if isinstance(v, dict)]
         video_lines: list[str] = []
-        for vid in videos[:5]:
+        for vid in list(seen_videos.values())[:6]:
             title = str(vid.get("title") or "Video sin título").strip()
             v_views = vid.get("views")
             v_likes = vid.get("likes")
@@ -4394,42 +4470,193 @@ class NelHealthCoachBot:
                 extras.append(f"{v_likes:,} likes" if isinstance(v_likes, int) else f"{v_likes} likes")
             detail = f" ({', '.join(extras)})" if extras else ""
             video_lines.append(f"  - {html.escape(title[:70])}{html.escape(detail)}")
-        if len(videos) > 5:
-            video_lines.append(f"  <i>...y {len(videos) - 5} video(s) más</i>")
+        if len(seen_videos) > 6:
+            video_lines.append(f"  <i>...y {len(seen_videos) - 6} video(s) más</i>")
 
+        short_week = period_label.split("(")[0].strip() or period_label
         lines = [
-            "📸 <b>Capture de estadísticas de TikTok guardado</b>",
+            "📸 <b>Lote de captures de TikTok procesado</b>",
             f"🗓️ <b>Semana asignada:</b> <code>{html.escape(period_label)}</code> (<code>{html.escape(week_key)}</code>)",
-            f"📦 <b>Captures acumulados en esa semana:</b> <b>{total_captures}</b>",
         ]
-        period_detected = str(capture.get("period_detected") or "").strip()
-        if period_detected:
-            lines.append(f"🔎 <b>Periodo visible en capture:</b> <i>{html.escape(period_detected)}</i>")
-        if metric_parts:
-            lines.append("\n<b>Métricas de cuenta extraídas:</b>\n" + "\n".join(metric_parts))
-        if video_lines:
-            lines.append("\n<b>Videos detectados:</b>\n" + "\n".join(video_lines))
-        raw_summary = str(capture.get("raw_summary") or "").strip()
-        if raw_summary:
-            lines.append(f"\n📝 <b>Resumen:</b> {html.escape(raw_summary)}")
-        observations = str(capture.get("key_observations") or "").strip()
-        if observations:
-            lines.append(f"💡 <b>Observaciones:</b> <i>{html.escape(observations)}</i>")
+        if moved_count is not None:
+            lines.append(f"📅 <b>Captures movidos a esta semana:</b> <b>{moved_count}</b>")
+        elif new_saved_count is not None:
+            lines.append(f"✅ <b>Nuevos guardados en este lote:</b> <b>{new_saved_count}</b>")
+        if skipped_duplicates:
+            lines.append(f"♻️ <b>Captures duplicados omitidos:</b> <b>{skipped_duplicates}</b>")
+        if rejected_count:
+            lines.append(f"⚠️ <b>Imágenes descartadas (no eran estadísticas de TikTok):</b> <b>{rejected_count}</b>")
+        if error_count:
+            lines.append(f"❌ <b>Imágenes con error de lectura:</b> <b>{error_count}</b>")
+
         lines.append(
-            "\n<i>Puedes enviar más captures ahora mismo o presionar abajo para generar/actualizar el informe semanal.</i>"
+            f"📦 <b>Total acumulado en {html.escape(short_week)}:</b> <b>{total_week_captures}</b> capture(s)"
+        )
+        if metric_parts:
+            lines.append("\n<b>Métricas de cuenta detectadas:</b>\n" + "\n".join(metric_parts))
+        if video_lines:
+            lines.append("\n<b>Videos detectados en el lote:</b>\n" + "\n".join(video_lines))
+        lines.append(
+            "\n<i>Cuando termines de subir tus captures, presiona abajo para generar/actualizar el informe semanal.</i>"
         )
         return "\n".join(lines)
+
+    async def _analyze_single_capture_item(
+        self,
+        bot: Any,
+        semaphore: asyncio.Semaphore,
+        item: tuple[str, str, str, str | None],
+    ) -> dict[str, Any]:
+        tg_file_id, mime_type, caption, _ = item
+        async with semaphore:
+            try:
+                tg_file = await bot.get_file(tg_file_id)
+                raw_bytes = bytes(await tg_file.download_as_bytearray())
+                img_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
+                extraction = await asyncio.to_thread(
+                    extract_tiktok_stats_from_image,
+                    raw_bytes,
+                    mime_type,
+                    caption,
+                    self.settings.gemini_api_key,
+                    self.settings.gemini_model,
+                )
+                return {
+                    "ok": True,
+                    "extraction": extraction,
+                    "image_sha256": img_hash,
+                    "caption": caption,
+                }
+            except Exception as exc:
+                logger.exception("Error analizando capture de TikTok (%s): %s", tg_file_id, exc)
+                return {"ok": False, "error": str(exc)}
+
+    async def _flush_capture_batch(self, chat_id: int, bot: Any) -> None:
+        batch = self._capture_batches.pop(chat_id, None)
+        if batch is None or not batch.items:
+            return
+
+        total_items = len(batch.items)
+        week_num, _, _ = compute_month_week_info(batch.target_dt)
+        week_key = format_tiktok_week_key(batch.target_dt)
+
+        if batch.status_message is not None:
+            try:
+                await batch.status_message.edit_text(
+                    f"📸 Analizando <b>{total_items}</b> capture(s) de TikTok con Gemini Vision "
+                    f"para <code>{html.escape(batch.period_label)}</code>...",
+                    parse_mode=ParseMode.HTML,
+                )
+            except TelegramError:
+                pass
+
+        semaphore = asyncio.Semaphore(4)
+        results = await asyncio.gather(
+            *(self._analyze_single_capture_item(bot, semaphore, item) for item in batch.items)
+        )
+
+        valid_payloads: list[dict[str, Any]] = []
+        rejected_count = 0
+        error_count = 0
+        for res in results:
+            if not res.get("ok"):
+                error_count += 1
+                continue
+            extraction = res["extraction"]
+            if not extraction.is_tiktok_analytics:
+                rejected_count += 1
+                continue
+            payload = extraction.model_dump()
+            payload["source_caption"] = res.get("caption", "")
+            payload["image_sha256"] = res.get("image_sha256", "")
+            valid_payloads.append(payload)
+
+        added_ids: list[str] = []
+        skipped_duplicates = 0
+        total_week_captures = 0
+        if valid_payloads:
+            bucket, added_ids, skipped_duplicates = await asyncio.to_thread(
+                append_tiktok_weekly_captures_batch,
+                week_key,
+                week_num=week_num,
+                year=batch.target_dt.year,
+                month=batch.target_dt.month,
+                period_label=batch.period_label,
+                captures_data=valid_payloads,
+                state_path=self.settings.state_file_path,
+            )
+            total_week_captures = len(bucket.get("captures") or [])
+        else:
+            existing_bucket = await asyncio.to_thread(
+                get_tiktok_weekly_snapshots,
+                week_key,
+                self.settings.state_file_path,
+            )
+            total_week_captures = len(existing_bucket.get("captures") or [])
+
+        if added_ids:
+            self._capture_batch_ids[batch.batch_id] = list(added_ids)
+
+        if not valid_payloads and rejected_count > 0 and error_count == 0:
+            final_text = (
+                "⚠️ <b>Las imágenes enviadas no parecen captures de estadísticas de TikTok.</b>\n"
+                "No se guardó ninguna métrica.\n\n"
+                "Si deseas subir una pauta de video o imagen para publicar, súbela a Google Drive en la carpeta del mes."
+            )
+            reply_markup = None
+        else:
+            final_text = self._format_tiktok_batch_summary_html(
+                captures=valid_payloads,
+                period_label=batch.period_label,
+                week_key=week_key,
+                total_week_captures=total_week_captures,
+                new_saved_count=len(added_ids),
+                skipped_duplicates=skipped_duplicates,
+                rejected_count=rejected_count,
+                error_count=error_count,
+            )
+            reply_markup = self._build_tiktok_batch_keyboard(
+                week_key=week_key,
+                batch_id=batch.batch_id,
+                is_current_week=batch.is_current_week,
+                has_saved=bool(added_ids),
+            )
+
+        if batch.status_message is not None:
+            try:
+                await batch.status_message.edit_text(
+                    final_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return
+            except TelegramError:
+                pass
+        await bot.send_message(
+            chat_id=chat_id,
+            text=final_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+
+    async def _debounced_flush_capture_batch(self, chat_id: int, bot: Any) -> None:
+        try:
+            await asyncio.sleep(self.capture_batch_delay_seconds)
+            await self._flush_capture_batch(chat_id, bot)
+        except asyncio.CancelledError:
+            return
 
     async def handle_admin_media_capture(
         self,
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
     ) -> None:
-        """Ingest TikTok Analytics screenshots sent by an admin via Telegram."""
+        """Queue incoming TikTok Analytics screenshots into a debounced per-chat batch."""
         if not self._is_authorized_admin(update):
             return
         message = update.effective_message
-        if message is None:
+        chat = update.effective_chat
+        if message is None or chat is None:
             return
 
         tg_file_id = ""
@@ -4442,76 +4669,55 @@ class NelHealthCoachBot:
         else:
             return
 
+        chat_id = int(chat.id)
         caption = str(message.caption or "").strip()
         media_group_id = getattr(message, "media_group_id", None)
-        target_dt, period_label, is_current_week = self._resolve_capture_target_week(
+        target_dt, period_label, is_current_week, has_explicit = self._resolve_capture_target_week(
             caption,
             media_group_id=media_group_id,
         )
-        week_num, _, _ = compute_month_week_info(target_dt)
-        week_key = format_tiktok_week_key(target_dt)
 
-        status_msg = await message.reply_text(
-            "📸 Analizando capture de estadísticas de TikTok con Gemini Vision..."
-        )
-        try:
-            tg_file = await context.bot.get_file(tg_file_id)
-            raw_bytes = bytes(await tg_file.download_as_bytearray())
-            extraction = await asyncio.to_thread(
-                extract_tiktok_stats_from_image,
-                raw_bytes,
-                mime_type,
-                caption,
-                self.settings.gemini_api_key,
-                self.settings.gemini_model,
-            )
-        except Exception as exc:
-            logger.exception("Error analizando capture de TikTok: %s", exc)
-            await status_msg.edit_text(
-                f"❌ No pude analizar la imagen con Gemini Vision: {html.escape(str(exc))}",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-
-        if not extraction.is_tiktok_analytics:
-            reason = extraction.raw_summary or "No se detectaron métricas de TikTok Analytics."
-            await status_msg.edit_text(
-                "⚠️ <b>Esta imagen no parece un capture de estadísticas de TikTok.</b>\n"
-                f"<i>{html.escape(reason)}</i>\n\n"
-                "Si deseas subir una pauta de video o imagen para publicar, súbela a Google Drive en la carpeta del mes.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-
-        capture_payload = extraction.model_dump()
-        capture_payload["source_caption"] = caption
-        bucket = await asyncio.to_thread(
-            append_tiktok_weekly_capture,
-            week_key,
-            week_num=week_num,
-            year=target_dt.year,
-            month=target_dt.month,
-            period_label=period_label,
-            capture_data=capture_payload,
-            state_path=self.settings.state_file_path,
-        )
-        captures = list(bucket.get("captures") or [])
-        saved_capture = captures[-1] if captures else capture_payload
-        capture_id = str(saved_capture.get("capture_id") or "")
-
-        await status_msg.edit_text(
-            self._format_tiktok_capture_summary_html(
-                capture=saved_capture,
+        batch = self._capture_batches.get(chat_id)
+        if batch is None:
+            batch = CaptureBatch(
+                batch_id=uuid.uuid4().hex[:8],
+                chat_id=chat_id,
+                target_dt=target_dt,
                 period_label=period_label,
-                week_key=week_key,
-                total_captures=len(captures),
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._build_tiktok_capture_keyboard(
-                week_key=week_key,
-                capture_id=capture_id,
                 is_current_week=is_current_week,
-            ),
+                has_explicit_week=has_explicit,
+            )
+            self._capture_batches[chat_id] = batch
+        elif has_explicit and not batch.has_explicit_week:
+            batch.target_dt = target_dt
+            batch.period_label = period_label
+            batch.is_current_week = is_current_week
+            batch.has_explicit_week = True
+
+        batch.items.append((tg_file_id, mime_type, caption, media_group_id))
+        count = len(batch.items)
+        now_mono = time.monotonic()
+
+        if batch.status_message is None:
+            batch.status_message = await message.reply_text(
+                f"📸 Recibiendo captures de TikTok (<b>{count}</b>)... esperando un momento por si envías más.",
+                parse_mode=ParseMode.HTML,
+            )
+            batch.last_status_edit = now_mono
+        elif count in {2, 5, 10, 15, 20, 30} or (now_mono - batch.last_status_edit >= 1.0):
+            try:
+                await batch.status_message.edit_text(
+                    f"📸 Recibiendo captures de TikTok (<b>{count}</b> en cola)... esperando un momento a que termines.",
+                    parse_mode=ParseMode.HTML,
+                )
+                batch.last_status_edit = now_mono
+            except TelegramError:
+                pass
+
+        if batch.flush_task is not None and not batch.flush_task.done():
+            batch.flush_task.cancel()
+        batch.flush_task = asyncio.create_task(
+            self._debounced_flush_capture_batch(chat_id, context.bot)
         )
 
     async def _handle_tiktok_capture_callback(
@@ -4543,6 +4749,84 @@ class NelHealthCoachBot:
                 await self.notify_error(f"Error actualizando informe semanal: {exc}")
             return
 
+        if action in {"tt_mvb_prev", "tt_mvb_curr"}:
+            if ":" not in target_id:
+                return
+            source_week_key, batch_id = target_id.split(":", 1)
+            capture_ids = self._capture_batch_ids.get(batch_id) or []
+            if not capture_ids:
+                await query.message.reply_text(
+                    "ℹ️ Este lote pertenece a una sesión anterior o ya fue movido. Usa /captures para revisar o limpiar esa semana."
+                )
+                return
+            arg = ["anterior"] if action == "tt_mvb_prev" else []
+            target_dt, period_label = resolve_metrics_reference_dt(arg, now)
+            target_week_num, _, _ = compute_month_week_info(target_dt)
+            target_week_key = format_tiktok_week_key(target_dt)
+
+            moved_count = await asyncio.to_thread(
+                move_tiktok_weekly_captures_batch,
+                source_week_key,
+                capture_ids,
+                target_week_key=target_week_key,
+                week_num=target_week_num,
+                year=target_dt.year,
+                month=target_dt.month,
+                period_label=period_label,
+                state_path=self.settings.state_file_path,
+            )
+            if moved_count <= 0:
+                await query.message.reply_text("⚠️ No encontré los captures de este lote para moverlos.")
+                return
+
+            bucket = await asyncio.to_thread(
+                get_tiktok_weekly_snapshots,
+                target_week_key,
+                self.settings.state_file_path,
+            )
+            all_caps = [c for c in (bucket.get("captures") or []) if isinstance(c, dict)]
+            id_set = set(capture_ids)
+            moved_caps = [c for c in all_caps if str(c.get("capture_id", "")) in id_set]
+            await query.edit_message_text(
+                self._format_tiktok_batch_summary_html(
+                    captures=moved_caps,
+                    period_label=period_label,
+                    week_key=target_week_key,
+                    total_week_captures=len(all_caps),
+                    moved_count=moved_count,
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._build_tiktok_batch_keyboard(
+                    week_key=target_week_key,
+                    batch_id=batch_id,
+                    is_current_week=(target_week_key == current_week_key),
+                    has_saved=True,
+                ),
+            )
+            return
+
+        if action == "tt_delb":
+            if ":" not in target_id:
+                return
+            week_key, batch_id = target_id.split(":", 1)
+            capture_ids = self._capture_batch_ids.pop(batch_id, [])
+            if not capture_ids:
+                await query.message.reply_text(
+                    "ℹ️ Este lote pertenece a una sesión anterior o ya fue descartado. Usa /captures para limpiar la semana."
+                )
+                return
+            removed_count = await asyncio.to_thread(
+                remove_tiktok_weekly_captures_batch,
+                week_key,
+                capture_ids,
+                self.settings.state_file_path,
+            )
+            await query.edit_message_text(
+                f"🗑️ Lote descartado: se eliminaron <b>{removed_count}</b> capture(s) de <code>{html.escape(week_key)}</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
         if action in {"tt_mv_prev", "tt_mv_curr"}:
             if ":" not in target_id:
                 return
@@ -4551,7 +4835,6 @@ class NelHealthCoachBot:
             target_dt, period_label = resolve_metrics_reference_dt(arg, now)
             target_week_num, _, _ = compute_month_week_info(target_dt)
             target_week_key = format_tiktok_week_key(target_dt)
-
             moved = await asyncio.to_thread(
                 move_tiktok_weekly_capture,
                 source_week_key,
@@ -4563,30 +4846,10 @@ class NelHealthCoachBot:
                 period_label=period_label,
                 state_path=self.settings.state_file_path,
             )
-            if not moved:
-                await query.message.reply_text("⚠️ No encontré ese capture para moverlo (puede que ya haya sido eliminado).")
-                return
-
-            bucket = await asyncio.to_thread(
-                get_tiktok_weekly_snapshots,
-                target_week_key,
-                self.settings.state_file_path,
-            )
-            captures = [c for c in (bucket.get("captures") or []) if isinstance(c, dict)]
-            matched = next((c for c in captures if str(c.get("capture_id", "")) == capture_id), captures[-1] if captures else {})
             await query.edit_message_text(
-                self._format_tiktok_capture_summary_html(
-                    capture=matched,
-                    period_label=period_label,
-                    week_key=target_week_key,
-                    total_captures=len(captures),
-                ),
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._build_tiktok_capture_keyboard(
-                    week_key=target_week_key,
-                    capture_id=capture_id,
-                    is_current_week=(target_week_key == current_week_key),
-                ),
+                f"📅 Capture movido a <code>{html.escape(period_label)}</code>."
+                if moved
+                else "⚠️ No encontré ese capture para moverlo."
             )
             return
 
@@ -4636,9 +4899,11 @@ class NelHealthCoachBot:
             lines = [
                 f"📋 <b>Captures de TikTok en {html.escape(str(bucket.get('period_label') or week_key))}</b> ({len(captures)}):"
             ]
-            for idx, cap in enumerate(captures, start=1):
+            for idx, cap in enumerate(captures[:15], start=1):
                 summary = str(cap.get("raw_summary") or cap.get("screen_type") or "Capture").strip()
-                lines.append(f"{idx}. <code>{html.escape(str(cap.get('capture_id', '')))}</code> — {html.escape(summary[:140])}")
+                lines.append(f"{idx}. <code>{html.escape(str(cap.get('capture_id', '')))}</code> — {html.escape(summary[:120])}")
+            if len(captures) > 15:
+                lines.append(f"<i>...y {len(captures) - 15} capture(s) más</i>")
             await query.message.reply_text(
                 "\n".join(lines),
                 parse_mode=ParseMode.HTML,
