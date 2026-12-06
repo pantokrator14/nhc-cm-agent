@@ -528,6 +528,7 @@ async def run_agent(settings: Settings) -> None:
                     BotCommand("sugerencias", "Analizar tendencias y sugerir nuevas ideas virales"),
                     BotCommand("guion", "Generar guion listo para grabar y guardarlo en Drive"),
                     BotCommand("metricas", "Generar informe semanal (opcional: anterior o semana N)"),
+                    BotCommand("captures", "Ver captures de estadísticas de TikTok guardados"),
                     BotCommand("token", "Verificar vigencia y renovar META_ACCESS_TOKEN"),
                     BotCommand("id", "Ver tu Chat ID personal con este bot"),
                     BotCommand("status", "Ver propuestas pendientes y publicaciones programadas"),
@@ -542,9 +543,9 @@ async def run_agent(settings: Settings) -> None:
                     "• Ubicación IG fija: <code>California</code>\n"
                     "• Comentarios, DMs y Solicitudes de mensaje IG con respuestas asistidas activados\n"
                     "• Monitoreo diario preventivo de META_ACCESS_TOKEN activado\n"
-                    "• Informe semanal de métricas: Domingos 20:00 hrs\n"
+                    "• Informe semanal de métricas: Domingos 20:00 hrs (acepta captures de TikTok por chat)\n"
                     f"• Webhook IG en puerto {settings.webhook_port}\n"
-                    "Comandos: /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /token | /id | /status"
+                    "Comandos: /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /captures | /token | /id | /status"
                 ),
                 parse_mode=ParseMode.HTML,
             )

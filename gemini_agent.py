@@ -341,6 +341,121 @@ class VideoScriptResult(BaseModel):
     hashtags: str = Field(description="Exactamente 5 hashtags relevantes (máximo estricto 5), separados por espacios.")
 
 
+class TikTokCaptureVideoMetric(BaseModel):
+    """Per-video metric row extracted from a TikTok Analytics screenshot."""
+
+    title: str = Field(default="", description="Título o tema visible del video en TikTok.")
+    views: int | None = Field(default=None, description="Reproducciones / vistas del video.")
+    likes: int | None = Field(default=None, description="Me gusta del video.")
+    comments: int | None = Field(default=None, description="Comentarios del video.")
+    shares: int | None = Field(default=None, description="Veces compartido.")
+    saves: int | None = Field(default=None, description="Veces guardado / favoritos.")
+    avg_watch_time: str = Field(default="", description="Tiempo promedio de reproducción (si aparece).")
+    completion_rate: str = Field(default="", description="Porcentaje de video visto completo (si aparece).")
+    posted_date: str = Field(default="", description="Fecha de publicación visible (si aparece).")
+
+
+class TikTokCaptureAccountMetrics(BaseModel):
+    """Account-level TikTok Analytics totals extracted from a screenshot."""
+
+    views: int | None = Field(default=None, description="Vistas totales de videos en el periodo.")
+    profile_views: int | None = Field(default=None, description="Vistas de perfil.")
+    likes: int | None = Field(default=None, description="Me gusta totales.")
+    comments: int | None = Field(default=None, description="Comentarios totales.")
+    shares: int | None = Field(default=None, description="Compartidos totales.")
+    followers_total: int | None = Field(default=None, description="Seguidores totales visibles.")
+    net_followers: int | None = Field(default=None, description="Seguidores netos / nuevos del periodo.")
+    avg_watch_time: str = Field(default="", description="Tiempo medio de visualización visible.")
+    full_video_watched_pct: str = Field(default="", description="Porcentaje que vio el video completo.")
+
+
+class TikTokCaptureExtraction(BaseModel):
+    """Structured extraction from an admin-uploaded TikTok Analytics screenshot."""
+
+    is_tiktok_analytics: bool = Field(
+        description="True si la imagen corresponde a estadísticas/analíticas de TikTok (TikTok Studio, Creator Center o Analytics en app); False si es otra cosa."
+    )
+    screen_type: Literal["overview", "content", "video_detail", "followers", "other"] = Field(
+        default="other",
+        description="Tipo de pantalla capturada.",
+    )
+    period_detected: str = Field(
+        default="",
+        description="Rango de fechas o periodo visible en el capture (ej. 'Últimos 7 días', '30 nov - 6 dic').",
+    )
+    account_metrics: TikTokCaptureAccountMetrics = Field(default_factory=TikTokCaptureAccountMetrics)
+    videos: list[TikTokCaptureVideoMetric] = Field(default_factory=list)
+    key_observations: str = Field(
+        default="",
+        description="Observaciones clave visibles (picos, variaciones porcentuales, fuentes de tráfico, audiencia, retención).",
+    )
+    raw_summary: str = Field(
+        default="",
+        description="Resumen conciso en español de todas las métricas legibles en la captura.",
+    )
+
+
+def extract_tiktok_stats_from_image(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    user_caption: str = "",
+    api_key: str | None = None,
+    model: str | None = None,
+) -> TikTokCaptureExtraction:
+    """Use Gemini Vision to parse TikTok Analytics metrics from a screenshot image."""
+    if not image_bytes:
+        raise GeminiAgentError("La imagen recibida está vacía.")
+
+    client, resolved_model = _resolve_client_and_model(api_key, model)
+    image_part = types.Part.from_bytes(
+        data=image_bytes,
+        mime_type=mime_type or "image/jpeg",
+    )
+    caption_ctx = (
+        f"\nNota/texto del administrador junto a la captura: {user_caption.strip()}\n"
+        if user_caption.strip()
+        else ""
+    )
+    prompt = (
+        "Analiza esta captura de pantalla de estadísticas de TikTok (TikTok Studio / Analytics).\n"
+        f"{caption_ctx}\n"
+        "Reglas estrictas de extracción:\n"
+        "1. Si la imagen NO es de estadísticas/analíticas de TikTok (por ejemplo, una foto personal, un meme o una pantalla sin métricas de TikTok), marca `is_tiktok_analytics = false` y explica brevemente en `raw_summary`.\n"
+        "2. Extrae SOLO cifras visibles en la captura. Nunca inventes ni estimes números que no aparezcan.\n"
+        "3. Convierte abreviaciones a enteros exactos cuando corresponda (ej. '1.2K' -> 1200, '14.5 mil' -> 14500, '1,234' -> 1234, '1.1M' -> 1100000). Si un dato no aparece en pantalla, déjalo en null o cadena vacía.\n"
+        "4. Si aparecen variaciones porcentuales (ej. '+24%', '-10%'), fuentes de tráfico (Para ti, Búsqueda, Perfil), retención o demografía, inclúyelas en `key_observations`.\n"
+        "5. Si se listan videos individuales con sus vistas/likes/títulos, agrégalos a `videos`.\n"
+        "6. Redacta `raw_summary` en español claro y conciso (2 a 4 líneas) resumiendo lo que muestra la captura."
+    )
+
+    try:
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents=[image_part, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=TikTokCaptureExtraction,
+                temperature=0.1,
+            ),
+        )
+    except Exception as exc:
+        raise GeminiAgentError(
+            f"Error analizando captura de TikTok con Gemini ({resolved_model}): {exc}"
+        ) from exc
+
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, TikTokCaptureExtraction):
+        return parsed
+    if response.text:
+        try:
+            return TikTokCaptureExtraction.model_validate_json(response.text)
+        except Exception as exc:
+            raise GeminiAgentError(
+                f"Respuesta inválida de Gemini al analizar captura de TikTok: {exc}"
+            ) from exc
+    raise GeminiAgentError("Gemini devolvió una respuesta vacía al analizar la captura de TikTok.")
+
+
 class WeeklyMetricsReport(BaseModel):
     """Structured weekly analytics report and learned insights for Google Docs & memory."""
 
@@ -1368,6 +1483,7 @@ def generate_weekly_metrics_report(
     is_month_end_report: bool = False,
     month_label: str = "",
     is_month_start_week1: bool = False,
+    tiktok_captures: list[dict[str, Any]] | None = None,
 ) -> WeeklyMetricsReport:
     """Analyze weekly IG, Meta Ads, and TikTok metrics matching prior report structure + comparative reflection."""
     client, resolved_model = _resolve_client_and_model(api_key, model)
@@ -1376,6 +1492,7 @@ def generate_weekly_metrics_report(
             "instagram": ig_metrics,
             "meta_ads_campaigns": meta_ads_metrics,
             "tiktok_videos": tiktok_videos,
+            "tiktok_screenshot_captures": tiktok_captures or [],
         },
         ensure_ascii=False,
         indent=2,
@@ -1424,7 +1541,11 @@ def generate_weekly_metrics_report(
         "2. ANÁLISIS CUALITATIVO Y REFLEXIVO COMPARATIVO: En la sección cualitativa y reflexiva, analiza las métricas de los 7 días previos "
         "COMPARÁNDOLAS explícitamente con las semanas anteriores (subidas, caídas, retención, guardados, compartidos, respuesta de la audiencia, "
         "y si es Semana 1 de un mes nuevo, compáralo contra el mes anterior usando su última semana y resumen mensual).\n"
-        "3. TRANSPARENCIA: Nunca inventes cifras que no estén en el JSON recopilado ni en los informes previos; si una plataforma no reportó datos, indícalo claramente."
+        "3. TRANSPARENCIA Y TIKTOK DESDE CAPTURES: Nunca inventes cifras que no estén en el JSON recopilado ni en los informes previos. "
+        "Si `tiktok_videos` está vacío pero existen datos en `tiktok_screenshot_captures` (extraídos de capturas de TikTok Analytics enviadas por el administrador), "
+        "ÚSALOS como fuente oficial de TikTok para la sección de Desempeño Orgánico en TikTok, Resumen Ejecutivo, Análisis Cualitativo y Recomendaciones "
+        "(consolidando múltiples capturas de la misma semana sin duplicar totales de cuenta si muestran pantallas repetidas, e integrando los videos individuales visibles). "
+        "Si tanto `tiktok_videos` como `tiktok_screenshot_captures` están vacíos, indícalo claramente."
         f"{month_start_instruction}"
         f"{month_end_instruction}\n"
         "4. En `winning_insights`, resume en 3-5 líneas concretas qué temas, horarios o ganchos funcionaron mejor para mejorar futuras propuestas."

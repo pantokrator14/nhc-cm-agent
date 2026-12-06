@@ -1590,5 +1590,238 @@ class TestMetaAdsDsaCommentPollingAndRepublish(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(st["published_guideline_headers"], {})
 
 
+class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
+    def test_state_tiktok_capture_append_move_and_clear(self) -> None:
+        from drive_service import (
+            append_tiktok_weekly_capture,
+            clear_tiktok_weekly_captures,
+            get_tiktok_weekly_snapshots,
+            move_tiktok_weekly_capture,
+            parse_tiktok_week_key,
+            remove_tiktok_weekly_capture,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            bucket = append_tiktok_weekly_capture(
+                "2026-12-W1",
+                week_num=1,
+                year=2026,
+                month=12,
+                period_label="Semana 1 (01/12 al 06/12)",
+                capture_data={"capture_id": "cap111", "raw_summary": "1200 vistas"},
+                state_path=state_path,
+            )
+            self.assertEqual(len(bucket["captures"]), 1)
+
+            moved = move_tiktok_weekly_capture(
+                "2026-12-W1",
+                "cap111",
+                target_week_key="2026-11-W4",
+                week_num=4,
+                year=2026,
+                month=11,
+                period_label="Semana 4 (23/11 al 29/11)",
+                state_path=state_path,
+            )
+            self.assertTrue(moved)
+            self.assertEqual(get_tiktok_weekly_snapshots("2026-12-W1", state_path), {})
+            nov_bucket = get_tiktok_weekly_snapshots("2026-11-W4", state_path)
+            self.assertEqual(len(nov_bucket["captures"]), 1)
+
+            target_dt, label = parse_tiktok_week_key("2026-11-W4", tz=timezone.utc)
+            self.assertEqual((target_dt.year, target_dt.month, target_dt.day), (2026, 11, 29))
+            self.assertIn("Semana 4", label)
+
+            self.assertTrue(remove_tiktok_weekly_capture("2026-11-W4", "cap111", state_path))
+            self.assertEqual(get_tiktok_weekly_snapshots("2026-11-W4", state_path), {})
+
+            append_tiktok_weekly_capture(
+                "2026-12-W1",
+                week_num=1,
+                year=2026,
+                month=12,
+                period_label="Semana 1",
+                capture_data={"capture_id": "cap222"},
+                state_path=state_path,
+            )
+            self.assertEqual(clear_tiktok_weekly_captures("2026-12-W1", state_path), 1)
+
+    async def test_handle_admin_media_capture_accepts_album_and_rejects_non_analytics(self) -> None:
+        from drive_service import get_tiktok_weekly_snapshots
+        from gemini_agent import (
+            TikTokCaptureAccountMetrics,
+            TikTokCaptureExtraction,
+            TikTokCaptureVideoMetric,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl._get_reference_now = MagicMock(
+                return_value=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+            )
+
+            tg_file = MagicMock()
+            tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"fake-jpg-bytes"))
+            bot = MagicMock()
+            bot.get_file = AsyncMock(return_value=tg_file)
+            ctx = SimpleNamespace(bot=bot)
+
+            # 1) Non-TikTok image should be rejected and not saved
+            status_bad = MagicMock()
+            status_bad.edit_text = AsyncMock()
+            msg_bad = MagicMock()
+            msg_bad.photo = [SimpleNamespace(file_id="f_bad")]
+            msg_bad.document = None
+            msg_bad.caption = ""
+            msg_bad.media_group_id = None
+            msg_bad.reply_text = AsyncMock(return_value=status_bad)
+            upd_bad = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                effective_message=msg_bad,
+            )
+
+            non_tt = TikTokCaptureExtraction(
+                is_tiktok_analytics=False,
+                raw_summary="Es una foto de desayuno.",
+            )
+            with patch("telegram_bot.extract_tiktok_stats_from_image", return_value=non_tt):
+                await bot_ctrl.handle_admin_media_capture(upd_bad, ctx)
+
+            self.assertIn("no parece un capture", status_bad.edit_text.call_args.args[0])
+            self.assertEqual(
+                get_tiktok_weekly_snapshots("2026-12-W2", bot_ctrl.settings.state_file_path),
+                {},
+            )
+
+            # 2) Album with "semana pasada" in first photo assigns both photos to W1 (30/11-06/12 -> Dec W1)
+            valid_tt = TikTokCaptureExtraction(
+                is_tiktok_analytics=True,
+                screen_type="overview",
+                period_detected="Últimos 7 días",
+                account_metrics=TikTokCaptureAccountMetrics(views=5400, likes=320),
+                videos=[TikTokCaptureVideoMetric(title="Agua con sal marina", views=2100, likes=140)],
+                raw_summary="5,400 vistas totales y 320 me gusta en los últimos 7 días.",
+            )
+
+            status_1 = MagicMock()
+            status_1.edit_text = AsyncMock()
+            msg_1 = MagicMock()
+            msg_1.photo = [SimpleNamespace(file_id="f_1")]
+            msg_1.document = None
+            msg_1.caption = "semana pasada"
+            msg_1.media_group_id = "alb_99"
+            msg_1.reply_text = AsyncMock(return_value=status_1)
+            upd_1 = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                effective_message=msg_1,
+            )
+
+            status_2 = MagicMock()
+            status_2.edit_text = AsyncMock()
+            msg_2 = MagicMock()
+            msg_2.photo = [SimpleNamespace(file_id="f_2")]
+            msg_2.document = None
+            msg_2.caption = ""
+            msg_2.media_group_id = "alb_99"
+            msg_2.reply_text = AsyncMock(return_value=status_2)
+            upd_2 = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                effective_message=msg_2,
+            )
+
+            with patch("telegram_bot.extract_tiktok_stats_from_image", return_value=valid_tt):
+                await bot_ctrl.handle_admin_media_capture(upd_1, ctx)
+                await bot_ctrl.handle_admin_media_capture(upd_2, ctx)
+
+            w1_bucket = get_tiktok_weekly_snapshots("2026-12-W1", bot_ctrl.settings.state_file_path)
+            self.assertEqual(len(w1_bucket.get("captures", [])), 2)
+            self.assertIn("Captures acumulados en esa semana:</b> <b>2</b>", status_2.edit_text.call_args.args[0])
+
+    async def test_weekly_report_uses_saved_tiktok_captures_and_callback_updates_doc(self) -> None:
+        from drive_service import append_tiktok_weekly_capture, get_tiktok_weekly_snapshots
+        from gemini_agent import WeeklyMetricsReport
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            ref_dt = datetime(2026, 12, 6, 20, 0, tzinfo=timezone.utc)
+            bot_ctrl._get_reference_now = MagicMock(return_value=datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc))
+
+            append_tiktok_weekly_capture(
+                "2026-12-W2",
+                week_num=2,
+                year=2026,
+                month=12,
+                period_label="Semana 2",
+                capture_data={
+                    "capture_id": "mvcap1",
+                    "account_metrics": {"views": 8800, "likes": 510},
+                    "raw_summary": "8,800 vistas orgánicas.",
+                },
+                state_path=bot_ctrl.settings.state_file_path,
+            )
+
+            # Move capture from W2 to W1 via callback (simulating user realizing it was last week)
+            query = MagicMock()
+            query.data = "tt_mv_prev:2026-12-W2:mvcap1"
+            query.answer = AsyncMock()
+            query.edit_message_text = AsyncMock()
+            query.message = MagicMock()
+            query.message.reply_text = AsyncMock()
+            upd_mv = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                callback_query=query,
+            )
+            await bot_ctrl.handle_callback(upd_mv, SimpleNamespace())
+            self.assertEqual(len(get_tiktok_weekly_snapshots("2026-12-W1", bot_ctrl.settings.state_file_path).get("captures", [])), 1)
+
+            # Now generate report via tt_report callback for 2026-12-W1
+            captured_args: dict[str, Any] = {}
+
+            def _fake_report(*args, **kwargs):
+                captured_args["args"] = args
+                captured_args["kwargs"] = kwargs
+                return WeeklyMetricsReport(
+                    executive_summary="Resumen con TikTok.",
+                    report_document_text="Resumen Ejecutivo\nTikTok: 8,800 vistas",
+                    winning_insights="Ganchos de hidratación.",
+                )
+
+            query_rep = MagicMock()
+            query_rep.data = "tt_report:2026-12-W1"
+            query_rep.answer = AsyncMock()
+            query_rep.message = MagicMock()
+            query_rep.message.reply_text = AsyncMock()
+            upd_rep = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, first_name="Admin"),
+                callback_query=query_rep,
+            )
+
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m12", False)), patch(
+                "telegram_bot.ensure_statistics_week_folder", return_value=("stats1", "w1_folder", False)
+            ), patch("telegram_bot.collect_previous_weekly_reports", return_value=[]), patch(
+                "telegram_bot.get_monthly_guidelines", return_value="PAUTAS"
+            ), patch("telegram_bot.fetch_instagram_weekly_metrics", AsyncMock(return_value={})), patch(
+                "telegram_bot.fetch_meta_ads_weekly_insights", AsyncMock(return_value=[])
+            ), patch("telegram_bot.fetch_tiktok_recent_videos", AsyncMock(return_value=[])), patch(
+                "telegram_bot.generate_weekly_metrics_report", side_effect=_fake_report
+            ), patch("telegram_bot.create_or_update_google_doc", return_value=("doc_w1", False)):
+                await bot_ctrl.handle_callback(upd_rep, SimpleNamespace())
+
+            # Positional arg index 12 is tiktok_captures
+            passed_captures = captured_args["args"][12]
+            self.assertEqual(len(passed_captures), 1)
+            self.assertEqual(passed_captures[0]["account_metrics"]["views"], 8800)
+
+            admin_text = mock_tg_bot.send_message.call_args_list[-1].kwargs["text"]
+            self.assertIn("actualizado", admin_text)
+            self.assertIn("Captures de TikTok incluidos:</b> 1", admin_text)
+
+
 if __name__ == "__main__":
     unittest.main()

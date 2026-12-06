@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
@@ -406,6 +407,7 @@ def _empty_state() -> dict[str, Any]:
         "rollover_months": {},
         "guideline_snapshots": {},
         "manual_guideline_changes": [],
+        "tiktok_weekly_snapshots": {},
     }
 
 
@@ -466,6 +468,11 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
             list(data["manual_guideline_changes"])
             if isinstance(data.get("manual_guideline_changes"), list)
             else []
+        ),
+        "tiktok_weekly_snapshots": (
+            data["tiktok_weekly_snapshots"]
+            if isinstance(data.get("tiktok_weekly_snapshots"), dict)
+            else {}
         ),
     }
 
@@ -4509,6 +4516,216 @@ def get_resources_catalog(state_path: Path | str | None = None) -> list[dict[str
     state = load_state(state_path)
     raw = state.get("resource_files") or {}
     return [dict(v) for v in raw.values() if isinstance(v, dict)]
+
+
+def format_tiktok_week_key(reference_dt: datetime) -> str:
+    """Return canonical week key `YYYY-MM-W<N>` for `reference_dt`."""
+    week_num, _, _ = compute_month_week_info(reference_dt)
+    return f"{reference_dt.strftime('%Y-%m')}-W{week_num}"
+
+
+def parse_tiktok_week_key(
+    week_key: str,
+    tz: tzinfo | None = None,
+) -> tuple[datetime, str]:
+    """Parse `YYYY-MM-W<N>` into `(reference_dt, period_label)`."""
+    match = re.fullmatch(r"(\d{4})-(\d{2})-W(\d{1,2})", week_key.strip())
+    if not match:
+        raise ValueError(f"Clave de semana inválida: {week_key}")
+    year = int(match.group(1))
+    month = int(match.group(2))
+    week_idx = int(match.group(3))
+    weeks = list_month_weeks(year, month)
+    if not (1 <= week_idx <= len(weeks)):
+        raise ValueError(f"Semana {week_idx} fuera de rango para {year}/{month:02d}.")
+    s_day, e_day = weeks[week_idx - 1]
+    target_dt = datetime(year, month, e_day, 20, 0, 0, tzinfo=tz)
+    period_label = f"Semana {week_idx} ({s_day:02d}/{month:02d} al {e_day:02d}/{month:02d})"
+    return target_dt, period_label
+
+
+def get_tiktok_weekly_snapshots(
+    week_key: str,
+    state_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Return persisted TikTok screenshot analytics snapshot for `week_key`."""
+    state = load_state(state_path)
+    snapshots = state.get("tiktok_weekly_snapshots") or {}
+    entry = snapshots.get(week_key)
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def append_tiktok_weekly_capture(
+    week_key: str,
+    *,
+    week_num: int,
+    year: int,
+    month: int,
+    period_label: str,
+    capture_data: dict[str, Any],
+    state_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append an extracted TikTok screenshot capture to `week_key` in `state.json`."""
+    path = _get_state_path(state_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    entry_data = dict(capture_data)
+    capture_id = str(entry_data.get("capture_id") or uuid.uuid4().hex[:8]).strip()
+    entry_data["capture_id"] = capture_id
+    entry_data.setdefault("captured_at", now_iso)
+
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+
+        snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
+        existing = snapshots.get(week_key)
+        bucket = dict(existing) if isinstance(existing, dict) else {}
+        captures = list(bucket.get("captures") or []) if isinstance(bucket.get("captures"), list) else []
+        captures.append(entry_data)
+
+        bucket.update(
+            {
+                "week_key": week_key,
+                "week_num": int(week_num),
+                "year": int(year),
+                "month": int(month),
+                "period_label": period_label,
+                "updated_at": now_iso,
+                "captures": captures,
+            }
+        )
+        snapshots[week_key] = bucket
+        state["tiktok_weekly_snapshots"] = snapshots
+        _save_state_unlocked(state, path)
+        return dict(bucket)
+
+
+def move_tiktok_weekly_capture(
+    source_week_key: str,
+    capture_id: str,
+    *,
+    target_week_key: str,
+    week_num: int,
+    year: int,
+    month: int,
+    period_label: str,
+    state_path: Path | str | None = None,
+) -> bool:
+    """Move a single TikTok capture from `source_week_key` to `target_week_key`."""
+    if source_week_key == target_week_key:
+        return True
+    path = _get_state_path(state_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return False
+
+        snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
+        src_bucket = snapshots.get(source_week_key)
+        if not isinstance(src_bucket, dict):
+            return False
+        src_captures = list(src_bucket.get("captures") or [])
+        moved_item: dict[str, Any] | None = None
+        remaining: list[dict[str, Any]] = []
+        for item in src_captures:
+            if isinstance(item, dict) and str(item.get("capture_id", "")) == capture_id and moved_item is None:
+                moved_item = dict(item)
+            else:
+                remaining.append(item)
+
+        if moved_item is None:
+            return False
+
+        if remaining:
+            src_updated = dict(src_bucket)
+            src_updated["captures"] = remaining
+            src_updated["updated_at"] = now_iso
+            snapshots[source_week_key] = src_updated
+        else:
+            snapshots.pop(source_week_key, None)
+
+        dst_existing = snapshots.get(target_week_key)
+        dst_bucket = dict(dst_existing) if isinstance(dst_existing, dict) else {}
+        dst_captures = list(dst_bucket.get("captures") or []) if isinstance(dst_bucket.get("captures"), list) else []
+        dst_captures.append(moved_item)
+        dst_bucket.update(
+            {
+                "week_key": target_week_key,
+                "week_num": int(week_num),
+                "year": int(year),
+                "month": int(month),
+                "period_label": period_label,
+                "updated_at": now_iso,
+                "captures": dst_captures,
+            }
+        )
+        snapshots[target_week_key] = dst_bucket
+        state["tiktok_weekly_snapshots"] = snapshots
+        _save_state_unlocked(state, path)
+        return True
+
+
+def remove_tiktok_weekly_capture(
+    week_key: str,
+    capture_id: str,
+    state_path: Path | str | None = None,
+) -> bool:
+    """Remove a single TikTok capture by `capture_id` from `week_key`."""
+    path = _get_state_path(state_path)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return False
+
+        snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
+        bucket = snapshots.get(week_key)
+        if not isinstance(bucket, dict):
+            return False
+        captures = list(bucket.get("captures") or [])
+        remaining = [
+            item for item in captures if not (isinstance(item, dict) and str(item.get("capture_id", "")) == capture_id)
+        ]
+        if len(remaining) == len(captures):
+            return False
+
+        if remaining:
+            updated = dict(bucket)
+            updated["captures"] = remaining
+            updated["updated_at"] = now_iso
+            snapshots[week_key] = updated
+        else:
+            snapshots.pop(week_key, None)
+        state["tiktok_weekly_snapshots"] = snapshots
+        _save_state_unlocked(state, path)
+        return True
+
+
+def clear_tiktok_weekly_captures(
+    week_key: str,
+    state_path: Path | str | None = None,
+) -> int:
+    """Delete all saved TikTok captures for `week_key` and return how many were removed."""
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            return 0
+        snapshots = dict(state.get("tiktok_weekly_snapshots") or {})
+        bucket = snapshots.pop(week_key, None)
+        if not isinstance(bucket, dict):
+            return 0
+        removed_count = len(bucket.get("captures") or [])
+        state["tiktok_weekly_snapshots"] = snapshots
+        _save_state_unlocked(state, path)
+        return removed_count
 
 
 def format_resources_catalog_context(resources: list[dict[str, Any]], limit: int = 15) -> str:
