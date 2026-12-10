@@ -929,6 +929,64 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertFalse(all_items[1].is_published)
             self.assertEqual(all_items[1].entry.header, "02. PRIMITIVOS")
 
+    def test_resequence_skips_deleted_file_entries_without_creating_numbering_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            state_path = Path(tmpdir) / "state.json"
+            mock_docs = MagicMock()
+            doc_with_gap = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. historia diciembre [PUBLICADO]\n"
+                "Fecha: Martes 01/12/2026\nHorario: 07:00 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: H1\nCaption:\nTexto.\nHashtags: #a #b #c #d #e\n\n"
+                "02. Adicción al azúcar [PUBLICADO]\n"
+                "Fecha: Miércoles 02/12/2026\nHorario: 19:15 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Adiccion\nCaption:\nTexto.\nHashtags: #a #b #c #d #e\n\n"
+                "03. HISTORIA-EL SUEÑO [PUBLICADO]\n"
+                "Fecha: Jueves 03/12/2026\nHorario: 06:00 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Sueno\nCaption:\nTexto.\nHashtags: #a #b #c #d #e\n"
+            )
+            month_files = [
+                {"id": "f_h1", "name": "01. historia diciembre.mp4", "mimeType": "video/mp4"},
+                {"id": "f_sueno", "name": "03. HISTORIA-EL SUEÑO.mp4", "mimeType": "video/mp4"},
+            ]
+            mock_docs.documents().get().execute.return_value = {
+                "body": {
+                    "content": [
+                        {"startIndex": 1, "endIndex": 25, "paragraph": {"elements": [{"textRun": {"content": "=== PAUTAS DEL MES ===\n"}}]}},
+                        {"startIndex": 25, "endIndex": 60, "paragraph": {"elements": [{"textRun": {"content": "01. historia diciembre [PUBLICADO]\n"}}]}},
+                    ]
+                }
+            }
+            with patch.object(drive_service, "get_monthly_doc_metadata", return_value={"id": "doc_pautas"}), patch.object(
+                drive_service, "get_guidelines_text", return_value=doc_with_gap
+            ), patch.object(drive_service, "list_month_media_files", return_value=month_files), patch.object(
+                drive_service, "_get_docs_client", return_value=mock_docs
+            ), patch.object(
+                drive_service, "rename_drive_file", side_effect=lambda fid, new_name, credentials_path=None: new_name
+            ) as ren_mock:
+                out = drive_service.resequence_month_guidelines_and_drive("m12", credentials_path=sa_path, state_path=state_path)
+
+            self.assertTrue(out["doc_updated"])
+            self.assertEqual(
+                out["header_map"],
+                {
+                    "01. historia diciembre": "01. historia diciembre",
+                    "02. Adicción al azúcar": "[Sin archivo] Adicción al azúcar",
+                    "03. HISTORIA-EL SUEÑO": "02. HISTORIA-EL SUEÑO",
+                },
+            )
+            self.assertEqual(
+                [(c.args[0], c.args[1]) for c in ren_mock.call_args_list],
+                [("f_sueno", "02. HISTORIA-EL SUEÑO.mp4")],
+            )
+            # Also ensure parser still recognizes [Sin archivo] entries
+            parsed = drive_service.parse_guidelines_entries(
+                "=== PAUTAS DEL MES ===\n[Sin archivo] Adicción al azúcar [PUBLICADO]\nFecha: Miércoles 02/12/2026\n"
+            )
+            self.assertEqual(len(parsed), 1)
+            self.assertTrue(parsed[0].is_marked_published)
+
 
 if __name__ == "__main__":
     unittest.main()

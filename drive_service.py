@@ -2337,7 +2337,7 @@ def compute_next_numbering_and_filename(
             max_drive_num = max(max_drive_num, int(m.group(1)))
 
     parsed_entries = parse_guidelines_entries(guidelines_text)
-    max_doc_num = len(parsed_entries)
+    max_doc_num = 0
     for line in guidelines_text.splitlines():
         stripped = line.strip()
         m_main = re.match(r"^(\d+)\.\s+\S+", stripped)
@@ -2349,6 +2349,10 @@ def compute_next_numbering_and_filename(
         m_story = re.match(r"^Historia\s+(\d+)\s*:", stripped, flags=re.IGNORECASE)
         if m_story:
             max_doc_num = max(max_doc_num, int(m_story.group(1)))
+
+    # If all entries are numbered strictly for Drive files, fall back to numbered count only if empty
+    if max_doc_num == 0 and max_drive_num == 0:
+        max_doc_num = len(parsed_entries)
 
     next_num = max(max_drive_num, max_doc_num) + 1
 
@@ -2829,6 +2833,9 @@ def _match_entry_header(line: str) -> tuple[Literal["MAIN", "PRO_TIP"], str] | N
     m_story = re.match(r"^Historia\s+\d+\s*:\s*(.+)$", stripped, flags=re.IGNORECASE)
     if m_story:
         return "PRO_TIP", _strip_published_marker(m_story.group(1).strip())
+    m_nofile = re.match(r"^\[Sin\s+archivo\]\s+(.+)$", stripped, flags=re.IGNORECASE)
+    if m_nofile:
+        return "MAIN", _strip_published_marker(m_nofile.group(1).strip())
     m_main = re.match(r"^\d+\.\s+(.+)$", stripped)
     if m_main:
         title = _strip_published_marker(m_main.group(1).strip())
@@ -3799,6 +3806,7 @@ def unmark_entry_published_in_monthly_doc(
 
 def _strip_entry_prefix_for_reseq(header: str) -> str:
     clean = _strip_published_marker(header)
+    clean = re.sub(r"^\s*\[Sin\s+archivo\]\s+", "", clean, flags=re.IGNORECASE)
     clean = re.sub(r"^\s*(?:Pro\s*Tip\s+\d+\s*:|Historia\s+\d+\s*:)\s*", "", clean, flags=re.IGNORECASE)
     clean = re.sub(r"^\s*\d{1,3}\.\s+", "", clean)
     return clean.strip() or _strip_published_marker(header)
@@ -3838,13 +3846,16 @@ def resequence_month_guidelines_and_drive(
     header_map: dict[str, str] = {}
     doc_changed = [idx for idx, _ in sorted_entries] != [idx for idx, _ in indexed_entries]
 
-    for seq_num, (_, entry) in enumerate(sorted_entries, start=1):
+    seq_num = 0
+    for _, entry in sorted_entries:
         available_files = [f for f in month_files if str(f.get("id", "")) not in used_file_ids]
         matched_file = _match_entry_to_drive_file(entry, available_files, recorded_files)
         target_drive_name = ""
         fid = ""
+        pub_suffix = " [PUBLICADO]" if entry.is_marked_published else ""
 
         if matched_file is not None:
+            seq_num += 1
             fid = str(matched_file.get("id", ""))
             used_file_ids.add(fid)
             current_drive_name = str(matched_file.get("name", ""))
@@ -3858,12 +3869,13 @@ def resequence_month_guidelines_and_drive(
                     base_doc_name = unnumbered_drive[: -len(suffix)].strip() or unnumbered_drive
                 else:
                     base_doc_name = Path(unnumbered_drive).stem.strip() or unnumbered_drive
+            new_header = f"{seq_num:02d}. {base_doc_name}{pub_suffix}"
         else:
+            # Entries whose file was deleted from Drive do NOT consume a sequence number,
+            # preventing gaps (01 -> 03) in both Publicaciones/ and Pautas.
             current_drive_name = ""
             base_doc_name = _strip_entry_prefix_for_reseq(entry.header)
-
-        pub_suffix = " [PUBLICADO]" if entry.is_marked_published else ""
-        new_header = f"{seq_num:02d}. {base_doc_name}{pub_suffix}"
+            new_header = f"[Sin archivo] {base_doc_name}{pub_suffix}"
         if new_header != entry.header:
             doc_changed = True
         old_clean = _strip_published_marker(entry.header)

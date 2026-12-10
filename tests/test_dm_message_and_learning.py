@@ -683,6 +683,30 @@ class TestTelegramDmDisplayEditAndLearningLoop(unittest.IsolatedAsyncioTestCase)
             self.assertNotIn(pdf_url, res.proposal.dm_message)
             self.assertIn("https://nelhealthcoach.com", res.proposal.dm_message)
 
+    def test_keyword_frequency_note_limits_to_once_per_week_and_requires_non_copy_dm(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0)
+        doc_with_recent_dm = (
+            "=== PAUTAS DEL MES ===\n"
+            "08. MITO ELECTROLITOS CAROS post carrusel\n"
+            "Fecha: Jueves 10/12/2026\n"
+            "Horario: 07:30 hrs\n"
+            "DM automático: Sí (palabra clave: SUERO)\n"
+        )
+        note_hit = gemini_agent._build_keyword_frequency_note(doc_with_recent_dm, now)
+        self.assertIn("LÍMITE SEMANAL ALCANZADO", note_hit)
+        self.assertIn("has_keyword_cta = false", note_hit)
+
+        doc_without_recent_dm = (
+            "=== PAUTAS DEL MES ===\n"
+            "01. Apertura\n"
+            "Fecha: Lunes 02/11/2026\n"
+            "Horario: 07:30 hrs\n"
+            "DM automático: Sí (palabra clave: SALUD)\n"
+        )
+        note_open = gemini_agent._build_keyword_frequency_note(doc_without_recent_dm, now)
+        self.assertIn("MÁX. ~1 POR SEMANA", note_open)
+        self.assertIn("NO calquen ni repitan el caption", note_open)
+
 
 if __name__ == "__main__":
     unittest.main()

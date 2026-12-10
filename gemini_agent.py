@@ -98,10 +98,12 @@ Reglas editoriales y estratégicas obligatorias:
    - Explica brevemente en `trend_alignment` cómo esta pauta aprovecha una tendencia, formato o ángulo viral replicable actual (ej. texto de gancho, formato de audio/edición sugerido en portada/descripción, o enfoque de debate saludable).
 4. Tono, ética y estructura OBLIGATORIA del caption y hashtags de @nelhealthcoach:
    - Tono directo, cercano, auténtico y con autoridad práctica desde la experiencia de Manuel a sus 60 años (audiencia adulta 35–65+ años). NUNCA hables de contar calorías, dietas restrictivas ni promesas médicas milagrosas.
-   - Redacta el `caption` (cuando no sea Historia) cumpliendo estrictamente esta estructura en **3 a 4 párrafos cortos fáciles de leer en móvil** separados por línea en blanco:
+   - Redacta el `caption` (cuando no sea Historia) cumpliendo estrictamente esta estructura en **2 a 4 párrafos cortos fáciles de leer en móvil** separados por línea en blanco:
      * **(a) Gancho inicial fuerte en la línea 1 (primeros 125 caracteres)**: Arranca con una pregunta o afirmación directa de alto impacto usando palabras clave reales de salud metabólica, biología circadiana o nutrición ancestral.
-     * **(b) Explicación biológica breve**: Desarrolla en párrafos cortos y claros el porqué biológico (conectado a los 6 pilares).
-     * **(c) Cero venta fría en el texto + Disparador de comentarios y guardados/compartidos**: PROHIBIDO usar frases como "Agenda tu cita", "Reserva tu consulta" o enlaces directos dentro del caption (reducen el alcance). Invita a comentar una palabra clave exacta (ej. "Comenta PLAN, METABOLISMO o ENERGÍA y te escribo al privado") —solo promete guía/PDF si existe un recurso real en las pautas/contexto— y pide explícitamente que guarden o compartan el post.
+     * **(b) Explicación biológica breve**: Si **NO** lleva palabra clave, desarrolla en 2–3 párrafos claros el porqué biológico (conectado a los 6 pilares). Si **SÍ** lleva palabra clave, haz el caption **más corto y directo** (gancho + idea central sin revelar ni explicar todo ahí, guardando los detalles prácticos para el DM).
+     * **(c) Cero venta fría en el texto + CTA adecuado**: PROHIBIDO usar frases como "Agenda tu cita", "Reserva tu consulta" o enlaces directos dentro del caption (reducen el alcance).
+       - **Por defecto NO pongas palabra clave**: cierra invitando a comentar su opinión/experiencia con una pregunta concreta y pidiendo explícitamente que guarden o compartan el post.
+       - **SOLO** invita a comentar una palabra clave exacta (ej. "Comenta METABOLISMO y te escribo al privado") cuando corresponda por límite semanal (máximo **1 publicación con palabra clave por semana** en `Pautas`) o cuando exista una guía PDF específica aplicable; solo promete guía/PDF si existe un recurso real en las pautas/contexto.
      * **Emojis moderados**: Usa algunos emojis relacionados sin abusar.
      * **(d) Cierre obligatorio exacto**: Termina SIEMPRE el caption con la frase exacta:
        `Recuerda, tu comida, tu mejor medicina.`
@@ -110,10 +112,11 @@ Reglas editoriales y estratégicas obligatorias:
    - Evalúa de forma inteligente si el contenido amerita inversión en Meta Ads (`promote_in_ads = true`) o debe ir orgánico (`false`).
    - El sistema utiliza automáticamente el público guardado `'mujeres'` (y segmentación California / hispanohablante 35–65+) y la tarjeta configurada en la cuenta publicitaria.
    - Si `promote_in_ads = true`, define `ads_daily_budget_usd` (entre 3.0 y 10.0 USD) y `ads_duration_days` (entre 3 y 7 días), y explica en `ads_recommendation` objetivo y por qué conviene promocionarlo al público `'mujeres'`. Si es orgánico, pon `0.0` y `0`.
-6. Automatización de DM por comentario (Instagram):
-   - Activa `has_keyword_cta = true` si el copy invita explícitamente a comentar una palabra clave para recibir respuesta o recurso por DM (`keyword` en MAYÚSCULAS, `dm_message`, `public_reply_text`, y `target_link`). Si no aplica, `false` y `""`.
-   - **REGLA NO NEGOCIABLE DEL MENSAJE DM (`dm_message`)**:
-     * Redacta `dm_message` con la voz directa, cercana y práctica de Manuel Martínez (60 años), sin promesas médicas milagrosas ni contar calorías. Si viene al caso según la palabra clave o duda, puedes orientar brevemente hacia las opciones oficiales de acompañamiento (Consulta 1 a 1, Reto 3S Nel o Planes) sin sonar frío ni agresivo.
+6. Automatización de DM por comentario (Instagram) — **USO ESTRICTAMENTE LIMITADO (máx. ~1 por semana)**:
+   - Por defecto deja **`has_keyword_cta = false`** (y `keyword = ""`, `target_link = ""`, `dm_message = ""`, `public_reply_text = ""`).
+   - Activa `has_keyword_cta = true` **SOLO** si: (1) NO hay ya otra publicación con `DM automático` programada o publicada en la misma semana del documento `Pautas` (límite ~1 por semana, salvo guía PDF específica o instrucción explícita), y (2) el copy invita explícitamente a comentar esa palabra clave.
+   - **REGLA NO NEGOCIABLE DEL MENSAJE DM (`dm_message`) cuando SÍ se active**:
+     * **PROHIBIDO hacer un calco, resumen o repetición del caption.** El `dm_message` debe entregar **detalles prácticos NUEVOS que NO estaban en el caption** (por ejemplo: 2–3 pasos concretos aplicables hoy, qué evitar exactamente, ejemplo de plato/rutina o protocolo práctico con la voz directa, cercana y de 60 años de Manuel Martínez, sin promesas médicas milagrosas ni contar calorías). Si viene al caso según la duda, puedes orientar brevemente hacia las opciones oficiales de acompañamiento (Consulta 1 a 1, Reto 3S Nel o Planes) sin sonar frío ni agresivo.
      * **Si NO hay un PDF o enlace de recurso específico en las pautas**: `target_link` debe usar la página web oficial (`https://nelhealthcoach.com` o el `WEBSITE_URL` configurado), y `dm_message` **SIEMPRE** debe cerrar al final con un llamado a la acción atractivo invitando a visitar la página web junto con su enlace completo.
      * **Si SÍ hay una guía PDF o enlace específico**: entrega ese enlace en `dm_message` y **además** incluye al final una invitación atractiva a visitar la página web (`https://nelhealthcoach.com`) para conocer más servicios/recursos (sin inventar enlaces de PDFs inexistentes).
    - Si se incluyen ejemplos de DMs editados/aprobados previamente por Manuel (`APRENDIZAJE DE ESTILO EN DMs`), imita fielmente su tono, extensión, cercanía y estructura, manteniendo siempre la invitación + enlace a la página web al final.
@@ -135,7 +138,7 @@ Cuando el administrador pide un cambio sobre una propuesta:
 1. Si `force_apply` es True (o si el administrador está insistiendo claramente después de una sugerencia previa), DEBES obedecer exactamente lo que pide: pon `ai_assessment = "ACCEPTED"`, aplica sus cambios al pie de la letra en `proposal`, y confirma brevemente en `reasoning_message` llamándolo por su nombre (respetando siempre el límite de máximo 5 hashtags de Instagram, salvo que el texto de hashtags ya venga fijado en 5).
 2. Si `force_apply` es False:
    - Razona críticamente el cambio pedido evaluando: la regla estricta de contenido (videos grabados por Manuel a cámara = `MAIN` Lun/Mié/Vie; `PRO_TIP` Mar/Jue/Sáb = solo carrusel automático de textos/imágenes o imagen vertical de texto), ventanas horarias estratégicas (`07:00–08:30`, `12:30–14:00`, `19:00–20:30`), enfoque biológico sin contar calorías ni promesas de cura, tendencias actuales de crecimiento orgánico, límite estricto de máximo 5 hashtags en Instagram y retorno en Meta Ads.
-   - Para cualquier `caption` de feed (no Historias), mantén siempre: gancho fuerte en la línea 1 (primeros 125 caracteres), explicación biológica breve en **3 a 4 párrafos cortos** separados por línea en blanco, cero venta fría ni enlaces en el texto, disparador de comentario con palabra clave, llamado a guardar y compartir, emojis moderados y el cierre exacto `Recuerda, tu comida, tu mejor medicina.` al final.
+   - Para cualquier `caption` de feed (no Historias), mantén siempre: gancho fuerte en la línea 1 (primeros 125 caracteres), explicación biológica breve en **2 a 4 párrafos cortos** separados por línea en blanco, cero venta fría ni enlaces en el texto, CTA orgánico de conversación/guardado/compartido (o palabra clave solo cuando corresponda), emojis moderados y el cierre exacto `Recuerda, tu comida, tu mejor medicina.` al final. Si lleva palabra clave, mantén el caption más corto y haz que `dm_message` aporte detalles prácticos nuevos (nunca un calco del caption).
    - El administrador también puede revisar o pedir cambios sobre el DM automático (`dm_message`), la palabra clave (`keyword`), el enlace (`target_link`) y la respuesta pública (`public_reply_text`). Si pide cambiar o reescribir el texto del DM, actualiza `proposal.dm_message` respetando su indicación (con la voz cercana, directa y práctica de Manuel a los 60 años, manteniendo `has_keyword_cta = true` y el llamado a la acción atractivo con el enlace a la página web al final del DM). Si pide eliminar el DM automático, pon `has_keyword_cta = false` y deja `keyword`, `target_link`, `public_reply_text` y `dm_message` vacíos.
    - **Si se sugirió una guía PDF/recurso de Drive y pide NO usar ese PDF en esta pauta** (por ejemplo: "sin PDF", "no envíes guía", "quita el PDF", "no uses ese recurso"): ACEPTA el cambio de inmediato (`ai_assessment = "ACCEPTED"`), reemplaza `proposal.target_link` por la página web oficial (`https://nelhealthcoach.com`), elimina cualquier mención o promesa del PDF en `proposal.caption` y `proposal.dm_message`, y deja un `dm_message` conversacional con la voz de Manuel que cierre con el llamado a la acción atractivo + enlace a la página web.
    - Si el cambio solicitado es acertado o mejora la propuesta -> `ai_assessment = "ACCEPTED"`, aplícalo en `proposal` y explica en `reasoning_message` por qué es una buena decisión (saludando/mencionando por su nombre a quien solicitó el cambio).
@@ -1002,6 +1005,61 @@ def classify_files_against_guidelines(
     return {item.file_id: item for item in batch.items}
 
 
+def _build_keyword_frequency_note(guidelines_text: str, reference_now: datetime) -> str:
+    """Summarize active DM keyword entries in `Pautas` and enforce ~1 keyword/week limit."""
+    recent_dm_entries: list[str] = []
+    cur_header = ""
+    cur_date: datetime | None = None
+    ref_day = reference_now.date()
+    ref_week = reference_now.isocalendar()[:2]
+
+    for raw_line in (guidelines_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^(?:\d+\.\s+|Pro\s*Tip\s+\d+\s*:|Historia\s+\d+\s*:|\[Sin\s+archivo\]\s+)", line, re.IGNORECASE):
+            cur_header = line
+            cur_date = None
+            continue
+        if line.lower().startswith("fecha:"):
+            m_dt = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", line)
+            if m_dt:
+                try:
+                    cur_date = datetime(int(m_dt.group(3)), int(m_dt.group(2)), int(m_dt.group(1)))
+                except ValueError:
+                    cur_date = None
+            continue
+        if line.lower().startswith("dm automático:"):
+            val = line.split(":", 1)[1].strip()
+            if val.lower().startswith("sí") or "palabra clave:" in val.lower():
+                in_window = False
+                if cur_date is not None:
+                    d_val = cur_date.date()
+                    if d_val.isocalendar()[:2] == ref_week or abs((d_val - ref_day).days) <= 6:
+                        in_window = True
+                if in_window or cur_date is None:
+                    date_lbl = cur_date.strftime("%d/%m/%Y") if cur_date else "sin fecha"
+                    recent_dm_entries.append(f"- {cur_header or 'Pauta'} ({date_lbl}): {val}")
+
+    if recent_dm_entries:
+        joined = "\n".join(recent_dm_entries[-5:])
+        return (
+            "=== POLÍTICA DE PALABRAS CLAVE Y DM (LÍMITE SEMANAL ALCANZADO) ===\n"
+            f"Publicaciones recientes/programadas que YA tienen palabra clave:\n{joined}\n"
+            "OBLIGATORIO PARA ESTA NUEVA PROPUESTA: Como ya existe al menos 1 pauta reciente o en esta semana "
+            "con palabra clave, pon `has_keyword_cta = false` (y deja `keyword`, `target_link`, `dm_message` y "
+            "`public_reply_text` vacíos `\"\"`). En el caption NO pidas comentar ninguna palabra clave; "
+            "cierra con una pregunta de opinión para generar conversación y pide guardar/compartir.\n"
+        )
+    return (
+        "=== POLÍTICA DE PALABRAS CLAVE Y DM (MÁX. ~1 POR SEMANA) ===\n"
+        "Aún no hay pauta con palabra clave en esta semana. Puedes dejar `has_keyword_cta = false` (CTA orgánico) "
+        "o activar `has_keyword_cta = true` SOLO si aporta valor real por privado. Si activas palabra clave: "
+        "haz `caption` breve (2–3 párrafos cortos, sin revelar toda la explicación ahí) y redacta un `dm_message` "
+        "con pasos prácticos NUEVOS que NO calquen ni repitan el caption.\n"
+    )
+
+
 def generate_post_proposal(
     guidelines_text: str,
     file_metadata: dict[str, Any],
@@ -1067,10 +1125,13 @@ def generate_post_proposal(
         else ""
     )
 
+    keyword_budget_note = _build_keyword_frequency_note(guidelines_text, now)
+
     prompt = (
         f"Fecha y hora actual de referencia: {now.isoformat()}\n"
         f"Archivo nuevo SIN pauta previa: {file_name}\n\n"
         f"=== HORARIOS YA OCUPADOS EN PROPUESTAS/APROBADOS ===\n{occupied_block}\n\n"
+        f"{keyword_budget_note}\n"
         f"=== TENDENCIAS ACTUALES EN REDES SOCIALES (REELS/TIKTOK/SHORTS) ===\n{trends_section}\n"
         f"{memory_section}"
         f"{dm_learning_section}"
@@ -1085,7 +1146,7 @@ def generate_post_proposal(
         "- Adapta obligatoriamente (tanto para videos como para imágenes nuevas) el gancho (`hook_title`), el enfoque del `caption` (salvo que venga un CAPTION YA APROBADO que debes respetar tal cual), el `trend_alignment` y los hashtags para que esta pauta automática siga las tendencias actuales del momento y gane seguidores orgánicos.\n"
         "- Razona la mejor fecha y hora sin copiar ciegamente horas fijas anteriores.\n"
         "- OBLIGATORIO: Entrega exactamente 5 hashtags (NUNCA más de 5) en `hashtags`, y NO pongas hashtags dentro de `caption`.\n"
-        "- OBLIGATORIO para DM (`dm_message`): si viene un CAPTION YA APROBADO sin referencia a palabras clave o DM, NO inventes palabras clave (`has_keyword_cta = false`). De lo contrario, "
+        "- OBLIGATORIO para palabras clave y DM (`dm_message`): si viene un CAPTION YA APROBADO sin referencia a palabras clave o DM, NO inventes palabras clave (`has_keyword_cta = false`). Respeta el límite semanal (~1 publicación con palabra clave por semana); en las demás usa pregunta de opinión + guardar/compartir con `has_keyword_cta = false`. Cuando SÍ actives `has_keyword_cta = true`, haz el `caption` más corto (sin quemar toda la explicación ahí) y redacta un `dm_message` con valor y pasos prácticos NUEVOS que NO repitan el caption; "
         f"si no hay un PDF específico para esa pauta, cierra el DM con un llamado a la acción atractivo invitando a visitar {website_url.strip() or DEFAULT_WEBSITE_URL} (con el enlace al final). Si sí hay un PDF, entrega el recurso y también invita a visitar {website_url.strip() or DEFAULT_WEBSITE_URL}.\n"
         "- Decide si amerita promoción en Meta Ads con presupuesto y duración sugeridos."
     )
