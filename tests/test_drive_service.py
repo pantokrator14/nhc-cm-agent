@@ -679,7 +679,7 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
         }
         guidelines = "1. Apertura\n2. Camino\n3. Sol\nPro Tip 1: Agua\n"
         with patch.object(drive_service, "_get_drive_client", return_value=mock_drive):
-            # MAIN reel
+            # MAIN reel (unified 05. in both Pautas and Drive)
             hdr_main, fname_main = drive_service.compute_next_numbering_and_filename(
                 month_folder_id="m1",
                 guidelines_text=guidelines,
@@ -687,7 +687,7 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
                 short_title="Fitoncidas y pies descalzos",
                 original_filename="FITONCIDAS.mp4",
             )
-            self.assertEqual(hdr_main, "4. FITONCIDAS")
+            self.assertEqual(hdr_main, "05. FITONCIDAS")
             self.assertEqual(fname_main, "05. FITONCIDAS.mp4")
 
             # PRO_TIP video
@@ -698,7 +698,7 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
                 short_title="Tu dieta es tu biología",
                 original_filename="DIETA post carrusel.mp4",
             )
-            self.assertEqual(hdr_pt, "Pro Tip 2: DIETA post carrusel")
+            self.assertEqual(hdr_pt, "05. DIETA post carrusel")
             self.assertEqual(fname_pt, "05. DIETA post carrusel.mp4")
 
             # CAROUSEL folder
@@ -710,7 +710,7 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
                 original_filename="(CARRUSEL) Electrolitos v1.2",
                 is_carousel=True,
             )
-            self.assertEqual(hdr_car, "Pro Tip 2: (CARRUSEL) Electrolitos v1.2")
+            self.assertEqual(hdr_car, "05. (CARRUSEL) Electrolitos v1.2")
             self.assertEqual(fname_car, "05. (CARRUSEL) Electrolitos v1.2")
 
     def test_three_folder_structure_ignores_videos_crudos_and_reads_publicaciones(self) -> None:
@@ -767,6 +767,97 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(dirs, {"estadisticas": "stats_1", "videos_crudos": "raw_1", "publicaciones": "pub_1"})
             self.assertEqual(uploaded["id"], "up_1")
             self.assertEqual(uploaded["name"], "01. test.mp4")
+
+    def test_unmark_published_preserves_paragraph_newline_and_resequence_orders_chronologically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa_path = _write_sa_json(tmp)
+            state_path = tmp / "state.json"
+
+            # 1) unmark_entry_published_in_monthly_doc must NOT delete trailing \n
+            mock_docs = MagicMock()
+            mock_docs.documents().get().execute.return_value = {
+                "body": {
+                    "content": [
+                        {
+                            "startIndex": 1,
+                            "endIndex": 25,
+                            "paragraph": {"elements": [{"textRun": {"content": "=== PAUTAS DEL MES ===\n"}}]},
+                        },
+                        {
+                            "startIndex": 25,
+                            "endIndex": 64,
+                            "paragraph": {"elements": [{"textRun": {"content": "02. CAMINAR Y QUEMAR GRASA [PUBLICADO]\n"}}]},
+                        },
+                    ]
+                }
+            }
+            mock_docs.documents().batchUpdate().execute.return_value = {}
+            with patch.object(
+                drive_service, "get_monthly_doc_metadata", return_value={"id": "doc_pautas"}
+            ), patch.object(drive_service, "_get_docs_client", return_value=mock_docs):
+                mode = drive_service.unmark_entry_published_in_monthly_doc(
+                    "month_1", "02. CAMINAR Y QUEMAR GRASA", credentials_path=sa_path
+                )
+            self.assertEqual(mode, "docs_api")
+            del_range = mock_docs.documents().batchUpdate.call_args.kwargs["body"]["requests"][0]["deleteContentRange"]["range"]
+            # Paragraph text ends at index 63 (64 includes '\n'), so deleteContentRange must stop <= 63!
+            self.assertEqual(del_range["startIndex"], 51)
+            self.assertEqual(del_range["endIndex"], 63)
+
+            # 2) resequence_month_guidelines_and_drive sorts chronologically and aligns Drive filenames
+            unsorted_doc = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "05. FITONCIDAS\n"
+                "Fecha: Lunes 14/12/2026\n"
+                "Horario: 19:00 hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Árboles\n"
+                "Caption:\nTexto B.\n"
+                "Hashtags: #a #b #c #d #e\n\n"
+                "2. CAMINAR\n"
+                "Fecha: Viernes 11/12/2026\n"
+                "Horario: 19:00 hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Caminar\n"
+                "Caption:\nTexto A.\n"
+                "Hashtags: #a #b #c #d #e\n"
+            )
+            drive_service.mark_file_state("f_fit", "APPROVED", {"name": "05. FITONCIDAS.mp4", "doc_header": "05. FITONCIDAS"}, state_path)
+            drive_service.mark_file_state("f_cam", "APPROVED", {"name": "CAMINAR.mp4", "doc_header": "2. CAMINAR"}, state_path)
+            month_files = [
+                {"id": "f_fit", "name": "05. FITONCIDAS.mp4", "mimeType": "video/mp4"},
+                {"id": "f_cam", "name": "CAMINAR.mp4", "mimeType": "video/mp4"},
+            ]
+            mock_docs.documents().get().execute.return_value = {
+                "body": {
+                    "content": [
+                        {"startIndex": 1, "endIndex": 25, "paragraph": {"elements": [{"textRun": {"content": "=== PAUTAS DEL MES ===\n"}}]}},
+                        {"startIndex": 25, "endIndex": 40, "paragraph": {"elements": [{"textRun": {"content": "05. FITONCIDAS\n"}}]}},
+                        {"startIndex": 40, "endIndex": 64, "paragraph": {"elements": [{"textRun": {"content": "Fecha: Lunes 14/12/2026\n"}}]}},
+                    ]
+                }
+            }
+            with patch.object(drive_service, "get_monthly_doc_metadata", return_value={"id": "doc_pautas"}), patch.object(
+                drive_service, "get_guidelines_text", return_value=unsorted_doc
+            ), patch.object(drive_service, "list_month_media_files", return_value=month_files), patch.object(
+                drive_service, "_get_docs_client", return_value=mock_docs
+            ), patch.object(
+                drive_service, "rename_drive_file", side_effect=lambda fid, new_name, credentials_path=None: new_name
+            ) as ren_mock:
+                out = drive_service.resequence_month_guidelines_and_drive("m12", credentials_path=sa_path, state_path=state_path)
+
+            self.assertTrue(out["doc_updated"])
+            self.assertEqual(out["header_map"], {"05. FITONCIDAS": "02. FITONCIDAS", "2. CAMINAR": "01. CAMINAR"})
+            self.assertEqual(
+                [(c.args[0], c.args[1]) for c in ren_mock.call_args_list],
+                [("f_cam", "01. CAMINAR.mp4"), ("f_fit", "02. FITONCIDAS.mp4")],
+            )
+            st = drive_service.load_state(state_path)
+            self.assertEqual(st["files"]["f_cam"]["name"], "01. CAMINAR.mp4")
+            self.assertEqual(st["files"]["f_cam"]["doc_header"], "01. CAMINAR")
+            self.assertEqual(st["files"]["f_fit"]["name"], "02. FITONCIDAS.mp4")
+            self.assertEqual(st["files"]["f_fit"]["doc_header"], "02. FITONCIDAS")
 
 
 if __name__ == "__main__":

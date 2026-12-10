@@ -93,11 +93,11 @@ class TestStoryDetectionAndNormalization(unittest.TestCase):
                 original_filename="historia ORINAR.mp4",
                 is_story=True,
             )
-        self.assertEqual(header, "Historia 2: historia ORINAR")
+        self.assertEqual(header, "17. historia ORINAR")
         self.assertEqual(filename, "17. historia ORINAR.mp4")
         self.assertEqual(
-            drive_service._match_entry_header("Historia 2: historia ORINAR"),
-            ("PRO_TIP", "historia ORINAR"),
+            drive_service._match_entry_header("17. historia ORINAR"),
+            ("MAIN", "historia ORINAR"),
         )
 
 

@@ -101,6 +101,7 @@ from drive_service import (
     remove_tiktok_weekly_capture,
     remove_tiktok_weekly_captures_batch,
     rename_drive_file,
+    resequence_month_guidelines_and_drive,
     resolve_metrics_reference_dt,
     resolve_month_publications_folder_id,
     revoke_public_permission,
@@ -1219,8 +1220,10 @@ class NelHealthCoachBot:
         file_name = str(drive_file.get("name", entry.header))
         mime_type = str(drive_file.get("mimeType", "")).lower()
         is_video = mime_type.startswith("video/") or file_name.lower().endswith(".mp4")
-        is_story = is_story_filename(file_name) or bool(
-            re.match(r"^historia\b", entry.header.strip(), re.IGNORECASE)
+        is_story = (
+            is_story_filename(file_name)
+            or bool(re.match(r"^historia\b", entry.header.strip(), re.IGNORECASE))
+            or "historia de 24h" in entry.ads_raw.lower()
         )
         media_type = "STORIES" if is_story else ("REELS" if is_video else "IMAGE")
         clean_hashtags = (
@@ -2298,6 +2301,38 @@ class NelHealthCoachBot:
                 new_name=new_filename,
                 credentials_path=creds,
             )
+
+        if doc_meta:
+            try:
+                reseq = resequence_month_guidelines_and_drive(
+                    month_folder_id,
+                    credentials_path=creds,
+                    state_path=self.settings.state_file_path,
+                )
+                header_map: dict[str, str] = reseq.get("header_map") or {}
+                drive_renames: list[tuple[str, str, str]] = reseq.get("drive_renames") or []
+                clean_curr_hdr = _strip_published_marker(doc_header)
+                if clean_curr_hdr in header_map:
+                    doc_header = header_map[clean_curr_hdr]
+                for rfid, _, rfinal in drive_renames:
+                    if rfid == file_id:
+                        final_name = rfinal
+                    for other_sess in self.pending_proposals.values():
+                        if str(other_sess.file_metadata.get("id", "")) == rfid:
+                            other_sess.file_metadata["name"] = rfinal
+                for other_sess in self.pending_proposals.values():
+                    if other_sess.month_folder_id != month_folder_id:
+                        continue
+                    ohdr = _strip_published_marker(other_sess.doc_header or other_sess.existing_doc_header)
+                    if ohdr and ohdr in header_map:
+                        new_ohdr = header_map[ohdr]
+                        if other_sess.doc_header:
+                            other_sess.doc_header = new_ohdr
+                        if other_sess.existing_doc_header:
+                            other_sess.existing_doc_header = new_ohdr
+            except Exception as reseq_exc:
+                logger.debug("No se pudo resecuenciar orden cronológico tras aprobar: %s", reseq_exc)
+
         return doc_header, final_name
 
     async def handle_admin_text(
@@ -3498,8 +3533,14 @@ class NelHealthCoachBot:
                     return str(fid), str(meta.get("name", fid))
             return "", ""
 
-        # Detect renamed entry headers (same caption or same hook+fecha+horario) so
-        # updating a Doc title never mistakenly unschedules an active job.
+        # Detect renamed entry headers (same caption, same hook+fecha+horario, or same unnumbered title)
+        # so updating/resequencing a Doc title never mistakenly unschedules an active job.
+        def _unnumbered_norm(hdr_text: str) -> str:
+            cleaned = _strip_published_marker(hdr_text)
+            cleaned = re.sub(r"^\s*(?:Pro\s*Tip\s+\d+\s*:|Historia\s+\d+\s*:)\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"^\s*\d{1,3}\.\s+", "", cleaned)
+            return _normalize_match_text(cleaned)
+
         added_keys = [k for k in current_entries_by_key if k not in prev_snapshot]
         removed_keys = [k for k in prev_snapshot if k not in current_entries_by_key]
         renamed_new_to_old: dict[str, str] = {}
@@ -3508,12 +3549,14 @@ class NelHealthCoachBot:
             new_s = current_snaps_by_key[new_k]
             new_cap = _normalize_match_text(str(new_s.get("caption", "")))
             new_hook = _normalize_match_text(str(new_s.get("hook_title", "")))
+            new_unnum = _unnumbered_norm(str(new_s.get("header", "")))
             for old_k in removed_keys:
                 if old_k in used_old_keys:
                     continue
                 old_s = prev_snapshot[old_k]
                 old_cap = _normalize_match_text(str(old_s.get("caption", "")))
                 old_hook = _normalize_match_text(str(old_s.get("hook_title", "")))
+                old_unnum = _unnumbered_norm(str(old_s.get("header", "")))
                 same_caption = bool(new_cap and old_cap and new_cap == old_cap)
                 same_story_sig = bool(
                     new_hook
@@ -3522,7 +3565,8 @@ class NelHealthCoachBot:
                     and str(new_s.get("fecha_raw", "")) == str(old_s.get("fecha_raw", ""))
                     and str(new_s.get("horario_raw", "")) == str(old_s.get("horario_raw", ""))
                 )
-                if same_caption or same_story_sig:
+                same_unnumbered = bool(new_unnum and old_unnum and new_unnum == old_unnum)
+                if same_caption or same_story_sig or same_unnumbered:
                     renamed_new_to_old[new_k] = old_k
                     used_old_keys.add(old_k)
                     break

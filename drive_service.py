@@ -2335,22 +2335,22 @@ def compute_next_numbering_and_filename(
         m = re.match(r"^\s*(\d+)\b", name)
         if m:
             max_drive_num = max(max_drive_num, int(m.group(1)))
-    next_drive_num = max_drive_num + 1
 
-    max_main_num = 0
-    max_protip_num = 0
-    max_story_num = 0
+    parsed_entries = parse_guidelines_entries(guidelines_text)
+    max_doc_num = len(parsed_entries)
     for line in guidelines_text.splitlines():
         stripped = line.strip()
         m_main = re.match(r"^(\d+)\.\s+\S+", stripped)
         if m_main:
-            max_main_num = max(max_main_num, int(m_main.group(1)))
+            max_doc_num = max(max_doc_num, int(m_main.group(1)))
         m_protip = re.match(r"^Pro\s*Tip\s+(\d+)\s*:", stripped, flags=re.IGNORECASE)
         if m_protip:
-            max_protip_num = max(max_protip_num, int(m_protip.group(1)))
+            max_doc_num = max(max_doc_num, int(m_protip.group(1)))
         m_story = re.match(r"^Historia\s+(\d+)\s*:", stripped, flags=re.IGNORECASE)
         if m_story:
-            max_story_num = max(max_story_num, int(m_story.group(1)))
+            max_doc_num = max(max_doc_num, int(m_story.group(1)))
+
+    next_num = max(max_drive_num, max_doc_num) + 1
 
     # Keep the original Drive filename intact (never inject AI-suggested short_title/hook).
     raw_original = (original_filename or "").strip()
@@ -2368,14 +2368,9 @@ def compute_next_numbering_and_filename(
         else:
             base_doc_name = Path(unnumbered_name).stem.strip() or unnumbered_name
 
-    new_filename = f"{next_drive_num:02d}. {unnumbered_name}"
-
-    if is_story:
-        doc_header = f"Historia {max_story_num + 1}: {base_doc_name}"
-    elif post_category.upper() == "PRO_TIP":
-        doc_header = f"Pro Tip {max_protip_num + 1}: {base_doc_name}"
-    else:
-        doc_header = f"{max_main_num + 1}. {base_doc_name}"
+    # Unified chronological sequence number across both Drive (`NN. file.ext`) and Pautas (`NN. file`).
+    new_filename = f"{next_num:02d}. {unnumbered_name}"
+    doc_header = f"{next_num:02d}. {base_doc_name}"
 
     return doc_header, new_filename
 
@@ -2815,7 +2810,7 @@ _ENTRY_BOLD_PREFIXES = (
 )
 
 
-_PUBLISHED_HEADER_TAG_RE = re.compile(r"\s*\[(?:PUBLICADO|PUBLISHED)\]\s*", re.IGNORECASE)
+_PUBLISHED_HEADER_TAG_RE = re.compile(r"[ \t]*\[(?:PUBLICADO|PUBLISHED)\][ \t]*", re.IGNORECASE)
 
 
 def _strip_published_marker(text: str) -> str:
@@ -3680,13 +3675,11 @@ def unmark_entry_published_in_monthly_doc(
         if not tag_match:
             return "not_marked"
 
-        del_start = start_i + tag_match.start()
-        del_end = start_i + tag_match.end()
-        # Preserve one space if the tag sat between two words; otherwise trim trailing space.
-        before = raw_t[: tag_match.start()]
-        after = raw_t[tag_match.end() :]
-        if before.endswith(" ") or not after.strip():
-            del_start = start_i + tag_match.start()
+        max_text_end = start_i + _utf16_len(raw_t.rstrip("\r\n"))
+        del_start = start_i + _utf16_len(raw_t[: tag_match.start()])
+        del_end = min(start_i + _utf16_len(raw_t[: tag_match.end()]), max_text_end)
+        if del_end <= del_start:
+            return "not_marked"
         _execute_with_retry(
             docs_service.documents().batchUpdate(
                 documentId=doc_id,
@@ -3757,6 +3750,210 @@ def unmark_entry_published_in_monthly_doc(
         raise DriveServiceError(
             f"Error removiendo [PUBLICADO] en Doc {doc_id} vía Drive HTML: {drive_exc}"
         ) from drive_exc
+
+
+def _strip_entry_prefix_for_reseq(header: str) -> str:
+    clean = _strip_published_marker(header)
+    clean = re.sub(r"^\s*(?:Pro\s*Tip\s+\d+\s*:|Historia\s+\d+\s*:)\s*", "", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"^\s*\d{1,3}\.\s+", "", clean)
+    return clean.strip() or _strip_published_marker(header)
+
+
+def resequence_month_guidelines_and_drive(
+    month_folder_id: str,
+    credentials_path: Path | str | None = None,
+    state_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Sort `Pautas` chronologically, unify `01..NN` numbering in Doc and `Publicaciones/`, and sync state."""
+    doc_meta = get_monthly_doc_metadata(month_folder_id, credentials_path=credentials_path)
+    if not doc_meta:
+        return {"doc_updated": False, "drive_renames": [], "header_map": {}}
+
+    doc_id = str(doc_meta["id"])
+    guidelines_text = get_guidelines_text(doc_id, credentials_path=credentials_path)
+    entries = parse_guidelines_entries(guidelines_text)
+    if not entries:
+        return {"doc_updated": False, "drive_renames": [], "header_map": {}}
+
+    month_files = list_month_media_files(month_folder_id, credentials_path=credentials_path)
+    state = load_state(state_path)
+    recorded_files = state.get("files", {}) if isinstance(state.get("files"), dict) else {}
+
+    indexed_entries = list(enumerate(entries))
+    sorted_entries = sorted(
+        indexed_entries,
+        key=lambda pair: (
+            pair[1].scheduled_dt or datetime.max.replace(tzinfo=timezone.utc),
+            pair[0],
+        ),
+    )
+
+    used_file_ids: set[str] = set()
+    plan: list[dict[str, Any]] = []
+    header_map: dict[str, str] = {}
+    doc_changed = [idx for idx, _ in sorted_entries] != [idx for idx, _ in indexed_entries]
+
+    for seq_num, (_, entry) in enumerate(sorted_entries, start=1):
+        available_files = [f for f in month_files if str(f.get("id", "")) not in used_file_ids]
+        matched_file = _match_entry_to_drive_file(entry, available_files, recorded_files)
+        target_drive_name = ""
+        fid = ""
+
+        if matched_file is not None:
+            fid = str(matched_file.get("id", ""))
+            used_file_ids.add(fid)
+            current_drive_name = str(matched_file.get("name", ""))
+            unnumbered_drive = re.sub(r"^\s*\d{1,3}\.\s+", "", current_drive_name).strip() or current_drive_name
+            target_drive_name = f"{seq_num:02d}. {unnumbered_drive}"
+            if matched_file.get("is_carousel"):
+                base_doc_name = unnumbered_drive
+            else:
+                suffix = Path(unnumbered_drive).suffix
+                if suffix and suffix.lower() in SUPPORTED_EXTENSIONS:
+                    base_doc_name = unnumbered_drive[: -len(suffix)].strip() or unnumbered_drive
+                else:
+                    base_doc_name = Path(unnumbered_drive).stem.strip() or unnumbered_drive
+        else:
+            current_drive_name = ""
+            base_doc_name = _strip_entry_prefix_for_reseq(entry.header)
+
+        pub_suffix = " [PUBLICADO]" if entry.is_marked_published else ""
+        new_header = f"{seq_num:02d}. {base_doc_name}{pub_suffix}"
+        if new_header != entry.header:
+            doc_changed = True
+        old_clean = _strip_published_marker(entry.header)
+        new_clean = _strip_published_marker(new_header)
+        header_map[old_clean] = new_clean
+
+        raw_lines = entry.raw_block.splitlines()
+        new_lines = [new_header, *raw_lines[1:]] if raw_lines else [new_header]
+        plan.append(
+            {
+                "entry": entry,
+                "new_header": new_header,
+                "new_lines": new_lines,
+                "file_id": fid,
+                "current_drive_name": current_drive_name,
+                "target_drive_name": target_drive_name,
+            }
+        )
+
+    doc_updated = False
+    if doc_changed:
+        docs_service = _get_docs_client(credentials_path)
+        doc = _execute_with_retry(
+            docs_service.documents().get(documentId=doc_id),
+            f"docs_get_for_resequence({doc_id})",
+        )
+        doc_end_index, _, spans = _extract_doc_paragraphs_and_entries(doc)
+        if spans:
+            del_start = spans[0].start_index
+            del_end = max(del_start, doc_end_index - 1)
+            requests: list[dict[str, Any]] = []
+            if del_end > del_start:
+                requests.append(
+                    {
+                        "deleteContentRange": {
+                            "range": {"startIndex": del_start, "endIndex": del_end}
+                        }
+                    }
+                )
+            cursor = del_start
+            for idx_item, item in enumerate(plan):
+                item_lines: list[str] = item["new_lines"]
+                trailing = "\n" if idx_item == len(plan) - 1 else "\n\n"
+                block_text = "\n".join(item_lines) + trailing
+                requests.append(
+                    {
+                        "insertText": {
+                            "location": {"index": cursor},
+                            "text": block_text,
+                        }
+                    }
+                )
+                requests.extend(
+                    _build_entry_style_requests(
+                        entry_start=cursor,
+                        entry_lines=item_lines,
+                        bold_prefixes=_ENTRY_BOLD_PREFIXES,
+                        trailing_newlines=1 if idx_item == len(plan) - 1 else 2,
+                    )
+                )
+                cursor += _utf16_len(block_text)
+
+            _execute_with_retry(
+                docs_service.documents().batchUpdate(
+                    documentId=doc_id,
+                    body={"requests": requests},
+                ),
+                f"docs_resequence({doc_id})",
+            )
+            doc_updated = True
+
+    drive_renames: list[tuple[str, str, str]] = []
+    for item in plan:
+        fid = str(item["file_id"])
+        curr_name = str(item["current_drive_name"])
+        tgt_name = str(item["target_drive_name"])
+        if fid and tgt_name and curr_name != tgt_name:
+            final_name = rename_drive_file(fid, tgt_name, credentials_path=credentials_path)
+            drive_renames.append((fid, curr_name, final_name))
+
+    if doc_updated or drive_renames:
+        try:
+            refreshed_text = get_guidelines_text(doc_id, credentials_path=credentials_path)
+            refreshed_entries = parse_guidelines_entries(refreshed_text)
+            if refreshed_entries:
+                save_guideline_month_snapshot(month_folder_id, refreshed_entries, state_path=state_path)
+        except Exception as snap_exc:
+            logger.debug("No se pudo refrescar snapshot tras resecuenciar %s: %s", month_folder_id, snap_exc)
+
+        path = _get_state_path(state_path)
+        with _STATE_LOCK:
+            try:
+                st = _read_state_unlocked(path)
+            except DriveServiceError:
+                st = _empty_state()
+            norm_old_to_new = {_normalize_match_text(k): v for k, v in header_map.items()}
+            for item in plan:
+                fid = str(item["file_id"])
+                if not fid or fid not in st["files"]:
+                    continue
+                rec = st["files"][fid]
+                if item["target_drive_name"]:
+                    rec["name"] = item["target_drive_name"]
+                clean_new_hdr = _strip_published_marker(str(item["new_header"]))
+                if rec.get("doc_header"):
+                    rec["doc_header"] = clean_new_hdr
+                if rec.get("matched_entry"):
+                    rec["matched_entry"] = clean_new_hdr
+            for pub_key in list(st.get("published_guideline_headers", {}).keys()):
+                if pub_key in norm_old_to_new:
+                    new_clean = norm_old_to_new[pub_key]
+                    new_pub_key = _normalize_match_text(new_clean)
+                    if new_pub_key != pub_key:
+                        entry_meta = st["published_guideline_headers"].pop(pub_key)
+                        entry_meta["header"] = new_clean
+                        st["published_guideline_headers"][new_pub_key] = entry_meta
+            for pid, payload in list(st.get("scheduled_sessions", {}).items()):
+                if not isinstance(payload, dict):
+                    continue
+                fmeta = payload.get("file_metadata") or {}
+                sfid = str(fmeta.get("id", ""))
+                matched_plan = next((p for p in plan if p["file_id"] == sfid), None)
+                if matched_plan is not None:
+                    if matched_plan["target_drive_name"]:
+                        fmeta["name"] = matched_plan["target_drive_name"]
+                    clean_new_hdr = _strip_published_marker(str(matched_plan["new_header"]))
+                    payload["doc_header"] = clean_new_hdr
+                    payload["existing_doc_header"] = clean_new_hdr
+            _save_state_unlocked(st, path)
+
+    return {
+        "doc_updated": doc_updated,
+        "drive_renames": drive_renames,
+        "header_map": header_map,
+    }
 
 
 def list_month_weeks(year: int, month: int) -> list[tuple[int, int]]:
