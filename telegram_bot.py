@@ -80,6 +80,7 @@ from drive_service import (
     get_scheduled_times_from_state,
     get_tiktok_weekly_snapshots,
     guideline_entry_snapshot,
+    inspect_guidelines,
     is_comment_processed,
     is_last_weekly_report_of_month,
     list_month_media_files,
@@ -599,6 +600,7 @@ class NelHealthCoachBot:
         self.cached_unpublished_pautas: dict[str, UnpublishedGuidelineItem] = {}
         self.cached_pautas_month_folder_id: str = ""
         self.cached_pautas_guidelines_text: str = ""
+        self.cached_pautas_show_all: bool = False
         self.cached_reopen_candidates: dict[str, dict[str, Any]] = {}
         self.notified_overdue_by_day: dict[str, set[str]] = {}
         self.cached_trend_ideas: list[TrendPostIdea] = []
@@ -1526,6 +1528,8 @@ class NelHealthCoachBot:
             "pauta_schedule",
             "pauta_unschedule",
             "pauta_mark_pub",
+            "pauta_reopen",
+            "pauta_show_all",
             "pauta_list",
             "pauta_refresh",
         }:
@@ -2862,6 +2866,7 @@ class NelHealthCoachBot:
         self,
         *,
         status_note: str = "",
+        show_all: bool = False,
     ) -> None:
         now = self._get_reference_now()
         year_str = now.strftime("%Y")
@@ -2898,8 +2903,8 @@ class NelHealthCoachBot:
             access_token=self._get_effective_meta_token(),
             limit=50,
         )
-        unpublished = await asyncio.to_thread(
-            find_unpublished_guidelines,
+        all_items = await asyncio.to_thread(
+            inspect_guidelines,
             guidelines_text,
             month_files,
             self.settings.state_file_path,
@@ -2910,18 +2915,49 @@ class NelHealthCoachBot:
 
         self.cached_pautas_month_folder_id = month_folder_id
         self.cached_pautas_guidelines_text = guidelines_text
+        self.cached_pautas_show_all = show_all
         self.cached_unpublished_pautas = {}
 
-        if not unpublished:
+        if not all_items:
             await self._send_admin_message(
-                f"✅ Todas las pautas registradas en el documento de <code>{year_str}/{month_str}</code> "
-                "ya aparecen publicadas (o marcadas como publicadas)."
+                f"ℹ️ El documento <code>Pautas</code> de <code>{year_str}/{month_str}</code> todavía no tiene pautas registradas."
             )
             return
 
-        lines = [
-            f"📋 <b>Pautas sin publicar en {year_str}/{month_str} ({len(unpublished)})</b>",
-        ]
+        unpublished = [item for item in all_items if not item.is_published]
+        published_items = [item for item in all_items if item.is_published]
+        display_items = all_items if show_all else unpublished
+
+        if not display_items:
+            published_names = "\n".join(
+                f"• ✅ <b>{html.escape(it.entry.header)}</b> <i>({html.escape(it.published_reason or 'Publicada')})</i>"
+                for it in published_items
+            )
+            await self._send_long_html_message(
+                f"✅ Todas las pautas registradas en el documento de <code>{year_str}/{month_str}</code> ({len(all_items)}) "
+                "ya aparecen publicadas:\n\n"
+                f"{published_names}\n\n"
+                "Si quieres revisar, editar o reabrir alguna, pulsa <b>Ver todas las del Doc</b>.",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"👁️ Ver todas las del Doc ({len(all_items)})",
+                                callback_data="pauta_show_all:1",
+                            )
+                        ],
+                        [InlineKeyboardButton("🔄 Actualizar lista", callback_data="pauta_refresh:list")],
+                    ]
+                ),
+            )
+            return
+
+        title_line = (
+            f"📄 <b>Todas las pautas en {year_str}/{month_str} ({len(all_items)})</b>"
+            if show_all
+            else f"📋 <b>Pautas sin publicar en {year_str}/{month_str} ({len(unpublished)} de {len(all_items)} en el Doc)</b>"
+        )
+        lines = [title_line]
         if status_note:
             lines.append(f"<i>{html.escape(status_note)}</i>")
         lines.append(
@@ -2929,7 +2965,7 @@ class NelHealthCoachBot:
         )
 
         keyboard_rows: list[list[InlineKeyboardButton]] = []
-        for idx, item in enumerate(unpublished):
+        for idx, item in enumerate(display_items):
             key = f"p{idx}"
             self.cached_unpublished_pautas[key] = item
             entry = item.entry
@@ -2938,14 +2974,21 @@ class NelHealthCoachBot:
                 if item.drive_file
                 else "Sin archivo en Drive"
             )
-            if item.has_active_job:
+            if item.is_published:
+                badge = "🗑️ Descartada" if item.local_status == "DISCARDED" else "✅ Publicada"
+                btn_icon = "🗑️" if item.local_status == "DISCARDED" else "✅"
+            elif item.has_active_job:
                 badge = "🕒 En cola"
+                btn_icon = "🕒"
             elif item.is_overdue:
                 badge = "⏰ Atrasada"
+                btn_icon = "⏰"
             elif item.drive_file is None:
                 badge = "⚠️ Sin archivo"
+                btn_icon = "⚠️"
             else:
                 badge = "📅 Pendiente"
+                btn_icon = "📌"
 
             when_parts = [p for p in (entry.fecha_raw, entry.horario_raw) if p]
             when_str = " ".join(when_parts) if when_parts else "Sin fecha"
@@ -2960,7 +3003,6 @@ class NelHealthCoachBot:
                 f"  📁 {file_link} | 🕒 {html.escape(when_str)}"
             )
 
-            btn_icon = "⏰" if item.is_overdue else ("🕒" if item.has_active_job else "📌")
             short_btn = f"{btn_icon} {entry.header}"
             if item.drive_file:
                 short_btn += f" ({file_label})"
@@ -2973,9 +3015,35 @@ class NelHealthCoachBot:
                 ]
             )
 
-        keyboard_rows.append(
-            [InlineKeyboardButton("🔄 Actualizar lista", callback_data="pauta_refresh:list")]
-        )
+        if not show_all and published_items:
+            omitted_summary = ", ".join(
+                html.escape(it.entry.header.split("[")[0].strip()) for it in published_items
+            )
+            lines.append(
+                f"\n✅ <b>Omitidas por ya publicadas ({len(published_items)}):</b> <i>{omitted_summary}</i>\n"
+                "Pulsa <b>Ver todas las del Doc</b> si necesitas inspeccionar o reabrir alguna."
+            )
+
+        footer_row: list[InlineKeyboardButton] = []
+        if show_all:
+            footer_row.append(
+                InlineKeyboardButton(
+                    f"📋 Solo sin publicar ({len(unpublished)})",
+                    callback_data="pauta_list:open",
+                )
+            )
+            refresh_cb = "pauta_refresh:all"
+        else:
+            if published_items:
+                footer_row.append(
+                    InlineKeyboardButton(
+                        f"👁️ Ver todas las del Doc ({len(all_items)})",
+                        callback_data="pauta_show_all:1",
+                    )
+                )
+            refresh_cb = "pauta_refresh:list"
+        footer_row.append(InlineKeyboardButton("🔄 Actualizar", callback_data=refresh_cb))
+        keyboard_rows.append(footer_row)
         await self._send_long_html_message(
             "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(keyboard_rows),
@@ -2988,11 +3056,16 @@ class NelHealthCoachBot:
             if item.drive_file
             else "⚠️ No encontrado en Drive"
         )
-        status_label = (
-            "⏰ Atrasada (fecha en Pautas ya pasó)"
-            if item.is_overdue
-            else ("🕒 En cola del agente" if item.has_active_job else "📅 Pendiente")
-        )
+        if item.is_published:
+            prefix = "🗑️ Descartada" if item.local_status == "DISCARDED" else "✅ Publicada"
+            reason = f" ({item.published_reason})" if item.published_reason else ""
+            status_label = f"{prefix}{reason}"
+        elif item.is_overdue:
+            status_label = "⏰ Atrasada (fecha en Pautas ya pasó)"
+        elif item.has_active_job:
+            status_label = "🕒 En cola del agente"
+        else:
+            status_label = "📅 Pendiente"
         raw_tags = entry.hashtags.split()
         norm_tags = normalize_hashtags(entry.hashtags, max_count=MAX_INSTAGRAM_HASHTAGS)
         tag_warn = (
@@ -3043,9 +3116,21 @@ class NelHealthCoachBot:
             else self.settings.telegram_admin_chat_id
         )
         actor = self._resolve_admin_actor_name(update)
-        if action in {"pauta_refresh", "pauta_list"}:
+        if action == "pauta_show_all":
             try:
-                await self._render_pautas_list_and_send()
+                await self._render_pautas_list_and_send(show_all=True)
+            except Exception as exc:
+                logger.exception("Error listando todas las pautas: %s", exc)
+                await self.notify_error(f"Error consultando pautas del Doc: {exc}")
+            return
+
+        if action in {"pauta_refresh", "pauta_list"}:
+            want_all = (
+                target_id == "all"
+                or (target_id == "back" and getattr(self, "cached_pautas_show_all", False))
+            )
+            try:
+                await self._render_pautas_list_and_send(show_all=want_all)
             except Exception as exc:
                 logger.exception("Error listando pautas sin publicar: %s", exc)
                 await self.notify_error(f"Error consultando pautas sin publicar: {exc}")
@@ -3061,6 +3146,29 @@ class NelHealthCoachBot:
         entry = item.entry
         if action == "pauta_open":
             rows: list[list[InlineKeyboardButton]] = []
+            if item.is_published:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "♻️ Reabrir (pasar a pendiente)",
+                            callback_data=f"pauta_reopen:{target_id}",
+                        )
+                    ]
+                )
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "⬅️ Volver a lista",
+                            callback_data="pauta_list:back",
+                        )
+                    ]
+                )
+                await self._send_admin_message(
+                    text=self._format_guideline_detail_html(target_id, item),
+                    reply_markup=InlineKeyboardMarkup(rows),
+                )
+                return
+
             if item.drive_file is not None:
                 rows.append(
                     [
@@ -3108,6 +3216,47 @@ class NelHealthCoachBot:
             await self._send_admin_message(
                 text=self._format_guideline_detail_html(target_id, item),
                 reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
+        if action == "pauta_reopen":
+            fid = str(item.drive_file["id"]) if item.drive_file else ""
+            fname = str(item.drive_file.get("name", "")) if item.drive_file else ""
+            doc_header = await self._reopen_guideline_and_drive(
+                month_folder_id=self.cached_pautas_month_folder_id,
+                doc_header=_strip_published_marker(entry.header),
+                file_id=fid,
+                file_name=fname,
+            )
+            item.is_published = False
+            item.published_reason = ""
+            item.local_status = "ALREADY_IN_GUIDELINES" if doc_header else "PENDING_APPROVAL"
+            item.entry.is_marked_published = False
+            item.entry.header = _strip_published_marker(item.entry.header)
+            reopen_rows: list[list[InlineKeyboardButton]] = []
+            if item.drive_file is not None:
+                reopen_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "✏️ Editar pauta ahora",
+                            callback_data=f"pauta_edit:{target_id}",
+                        )
+                    ]
+                )
+            reopen_rows.append(
+                [
+                    InlineKeyboardButton(
+                        "📋 Ver pautas sin publicar",
+                        callback_data="pauta_list:open",
+                    )
+                ]
+            )
+            await self._send_admin_message(
+                text=(
+                    f"♻️ <b>Reabierta por {html.escape(actor)}:</b> {html.escape(doc_header or entry.header)}\n\n"
+                    "Ya volvió a estado pendiente (sin <code>[PUBLICADO]</code>)."
+                ),
+                reply_markup=InlineKeyboardMarkup(reopen_rows),
             )
             return
 
@@ -6925,6 +7074,109 @@ class NelHealthCoachBot:
             return
         await self._render_republicar_list(update.effective_message, show_all_published=False)
 
+    async def _reopen_guideline_and_drive(
+        self,
+        *,
+        month_folder_id: str,
+        doc_header: str,
+        file_id: str,
+        file_name: str,
+    ) -> str:
+        """Clear [PUBLICADO] markers in state, Google Doc Pautas, and Drive appProperties."""
+        if not month_folder_id:
+            now = self._get_reference_now()
+            res = await asyncio.to_thread(
+                ensure_current_month_folder,
+                self.settings.drive_root_folder_id,
+                now.strftime("%Y"),
+                now.strftime("%m"),
+                self.settings.google_application_credentials,
+                False,
+            )
+            month_folder_id = res.folder_id or ""
+
+        if doc_header:
+            await asyncio.to_thread(
+                unmark_guideline_header_published,
+                doc_header,
+                self.settings.state_file_path,
+            )
+        if month_folder_id:
+            try:
+                unmark_res = (
+                    await asyncio.to_thread(
+                        unmark_entry_published_in_monthly_doc,
+                        month_folder_id,
+                        doc_header,
+                        self.settings.google_application_credentials,
+                    )
+                    if doc_header
+                    else "not_found"
+                )
+                if unmark_res == "not_found" and file_id:
+                    # Header in state.json may be stale if Pautas header was renamed; match by Drive file.
+                    g_text = await asyncio.to_thread(
+                        get_monthly_guidelines,
+                        month_folder_id,
+                        self.settings.google_application_credentials,
+                    )
+                    m_files = await asyncio.to_thread(
+                        list_month_media_files,
+                        month_folder_id,
+                        self.settings.google_application_credentials,
+                    )
+                    st_now = await asyncio.to_thread(load_state, self.settings.state_file_path)
+                    rec_now = st_now.get("files", {}) if isinstance(st_now.get("files"), dict) else {}
+                    target_f = next(
+                        (f for f in m_files if str(f.get("id")) == file_id),
+                        {"id": file_id, "name": file_name},
+                    )
+                    for cand_e in parse_guidelines_entries(g_text):
+                        if _match_entry_to_drive_file(cand_e, [target_f], rec_now) is not None:
+                            doc_header = _strip_published_marker(cand_e.header)
+                            await asyncio.to_thread(
+                                unmark_guideline_header_published,
+                                doc_header,
+                                self.settings.state_file_path,
+                            )
+                            await asyncio.to_thread(
+                                unmark_entry_published_in_monthly_doc,
+                                month_folder_id,
+                                doc_header,
+                                self.settings.google_application_credentials,
+                            )
+                            break
+                if doc_header:
+                    await asyncio.to_thread(
+                        unmark_guideline_snapshot_published,
+                        month_folder_id,
+                        doc_header,
+                        self.settings.state_file_path,
+                    )
+            except Exception as exc:
+                logger.warning("No se pudo limpiar [PUBLICADO] del Doc para '%s': %s", doc_header, exc)
+
+        if file_id:
+            await asyncio.to_thread(
+                clear_drive_file_published,
+                file_id,
+                self.settings.google_application_credentials,
+            )
+            new_status = "ALREADY_IN_GUIDELINES" if doc_header else "PENDING_APPROVAL"
+            extra = (
+                {"name": file_name, "matched_entry": doc_header}
+                if doc_header
+                else {"name": file_name, "month_folder_id": month_folder_id}
+            )
+            await asyncio.to_thread(
+                mark_file_state,
+                file_id,
+                new_status,
+                extra,
+                self.settings.state_file_path,
+            )
+        return doc_header
+
     async def _handle_republish_callback(
         self,
         update: Update,
@@ -6975,95 +7227,11 @@ class NelHealthCoachBot:
         actor = self._resolve_admin_actor_name(update)
         fid = str(item["file_id"])
         fname = str(item["name"])
-        doc_header = str(item.get("doc_header") or "")
-        month_folder_id = str(item.get("month_folder_id") or "")
-        if not month_folder_id:
-            now = self._get_reference_now()
-            res = await asyncio.to_thread(
-                ensure_current_month_folder,
-                self.settings.drive_root_folder_id,
-                now.strftime("%Y"),
-                now.strftime("%m"),
-                self.settings.google_application_credentials,
-                False,
-            )
-            month_folder_id = res.folder_id or ""
-
-        if doc_header:
-            await asyncio.to_thread(
-                unmark_guideline_header_published,
-                doc_header,
-                self.settings.state_file_path,
-            )
-        if month_folder_id:
-            try:
-                unmark_res = (
-                    await asyncio.to_thread(
-                        unmark_entry_published_in_monthly_doc,
-                        month_folder_id,
-                        doc_header,
-                        self.settings.google_application_credentials,
-                    )
-                    if doc_header
-                    else "not_found"
-                )
-                if unmark_res == "not_found":
-                    # Header in state.json may be stale if Pautas header was renamed; match by Drive file.
-                    g_text = await asyncio.to_thread(
-                        get_monthly_guidelines,
-                        month_folder_id,
-                        self.settings.google_application_credentials,
-                    )
-                    m_files = await asyncio.to_thread(
-                        list_month_media_files,
-                        month_folder_id,
-                        self.settings.google_application_credentials,
-                    )
-                    st_now = await asyncio.to_thread(load_state, self.settings.state_file_path)
-                    rec_now = st_now.get("files", {}) if isinstance(st_now.get("files"), dict) else {}
-                    target_f = next((f for f in m_files if str(f.get("id")) == fid), {"id": fid, "name": fname})
-                    for cand_e in parse_guidelines_entries(g_text):
-                        if _match_entry_to_drive_file(cand_e, [target_f], rec_now) is not None:
-                            doc_header = _strip_published_marker(cand_e.header)
-                            await asyncio.to_thread(
-                                unmark_guideline_header_published,
-                                doc_header,
-                                self.settings.state_file_path,
-                            )
-                            await asyncio.to_thread(
-                                unmark_entry_published_in_monthly_doc,
-                                month_folder_id,
-                                doc_header,
-                                self.settings.google_application_credentials,
-                            )
-                            break
-                if doc_header:
-                    await asyncio.to_thread(
-                        unmark_guideline_snapshot_published,
-                        month_folder_id,
-                        doc_header,
-                        self.settings.state_file_path,
-                    )
-            except Exception as exc:
-                logger.warning("No se pudo limpiar [PUBLICADO] del Doc para '%s': %s", doc_header, exc)
-
-        await asyncio.to_thread(
-            clear_drive_file_published,
-            fid,
-            self.settings.google_application_credentials,
-        )
-        new_status = "ALREADY_IN_GUIDELINES" if doc_header else "PENDING_APPROVAL"
-        extra = (
-            {"name": fname, "matched_entry": doc_header}
-            if doc_header
-            else {"name": fname, "month_folder_id": month_folder_id}
-        )
-        await asyncio.to_thread(
-            mark_file_state,
-            fid,
-            new_status,
-            extra,
-            self.settings.state_file_path,
+        doc_header = await self._reopen_guideline_and_drive(
+            month_folder_id=str(item.get("month_folder_id") or ""),
+            doc_header=str(item.get("doc_header") or ""),
+            file_id=fid,
+            file_name=fname,
         )
         await query.edit_message_text(
             f"✅ <b>Reabierta por {html.escape(actor)}:</b> {html.escape(doc_header or fname)} ({_drive_file_link_html(fid, fname)})\n\n"

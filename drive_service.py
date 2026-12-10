@@ -2787,13 +2787,15 @@ class GuidelineEntry:
 
 @dataclass(slots=True)
 class UnpublishedGuidelineItem:
-    """An entry from `Pautas` that has not yet been published on Instagram."""
+    """An entry from `Pautas` (pending, queued, overdue, or already published)."""
 
     entry: GuidelineEntry
     drive_file: dict[str, Any] | None
     local_status: str
     is_overdue: bool
     has_active_job: bool
+    is_published: bool = False
+    published_reason: str = ""
 
 
 _ENTRY_BOLD_PREFIXES = (
@@ -3170,7 +3172,11 @@ def _entry_matches_ig_post(
 
     caption_norm = _normalize_match_text(entry.caption)
     caption_probe = caption_norm[:80].strip() if len(caption_norm) >= 20 else ""
-    cap_words = set(re.findall(r"[a-z0-9]{4,}", caption_norm))
+    # Strip #hashtags before counting caption words so repeated brand hashtags don't inflate overlap.
+    caption_body_norm = _normalize_match_text(
+        re.sub(r"#[\wáéíóúüñÁÉÍÓÚÜÑ]+", " ", entry.caption)
+    )
+    cap_words = set(re.findall(r"[a-z0-9]{4,}", caption_body_norm))
     entry_tags = {
         tag.lower()
         for tag in re.findall(r"#[\wáéíóúüñÁÉÍÓÚÜÑ]+", f"{entry.hashtags} {entry.caption}")
@@ -3191,18 +3197,21 @@ def _entry_matches_ig_post(
         if 10 <= len(caption_norm) < 20 and caption_norm in ig_cap:
             return True
 
-        ig_words = set(re.findall(r"[a-z0-9]{4,}", ig_cap))
+        ig_body_norm = _normalize_match_text(
+            re.sub(r"#[\wáéíóúüñÁÉÍÓÚÜÑ]+", " ", ig_raw)
+        )
+        ig_words = set(re.findall(r"[a-z0-9]{4,}", ig_body_norm))
         cap_overlap = (
             (len(cap_words & ig_words) / len(cap_words))
             if cap_words
             else 0.0
         )
 
-        # 2. High caption word overlap
-        if len(cap_words) >= 4 and cap_overlap >= 0.60:
+        # 2. High caption body word overlap
+        if len(cap_words) >= 4 and cap_overlap >= 0.65:
             return True
 
-        # 3. Hashtags + caption cross-check
+        # 3. Hashtags + caption cross-check (requires strong body overlap so shared brand tags don't collide)
         if entry_tags:
             ig_tags = {
                 tag.lower()
@@ -3210,15 +3219,15 @@ def _entry_matches_ig_post(
             }
             shared_tags = len(entry_tags & ig_tags)
             if shared_tags >= min(len(entry_tags), 3) and shared_tags >= 2:
-                if not cap_words or cap_overlap >= 0.30:
-                    return True
-            if len(entry_tags) >= 5 and entry_tags.issubset(ig_tags):
-                if not cap_words or bool(cap_words & ig_words):
+                if not cap_words:
+                    if shared_tags >= 3 or entry_tags == ig_tags:
+                        return True
+                elif cap_overlap >= 0.55:
                     return True
     return False
 
 
-def find_unpublished_guidelines(
+def inspect_guidelines(
     guidelines_text: str,
     month_files: list[dict[str, Any]],
     state_path: Path | str | None = None,
@@ -3226,7 +3235,7 @@ def find_unpublished_guidelines(
     active_scheduler_file_ids: set[str] | None = None,
     reference_now: datetime | None = None,
 ) -> list[UnpublishedGuidelineItem]:
-    """Return `Pautas` entries that do not appear published yet in state, Drive, or Instagram."""
+    """Return every entry in `Pautas` with resolved Drive link, queue flag, and publication status."""
     now = reference_now or datetime.now(resolve_timezone())
     state = load_state(state_path)
     recorded_files: dict[str, Any] = state["files"]
@@ -3238,19 +3247,14 @@ def find_unpublished_guidelines(
     ig_posts = recent_ig_media or []
 
     entries = parse_guidelines_entries(guidelines_text, default_tz=now.tzinfo)
-    unpublished: list[UnpublishedGuidelineItem] = []
+    items: list[UnpublishedGuidelineItem] = []
 
     for entry in entries:
-        if entry.is_marked_published:
-            continue
-
-        header_key = _normalize_match_text(_strip_published_marker(entry.header))
-        if header_key in published_headers_clean or _normalize_match_text(entry.header) in published_headers:
-            continue
-
         drive_file = _match_entry_to_drive_file(entry, month_files, recorded_files)
         local_status = "UNLINKED"
         has_active_job = False
+        drive_app_status = ""
+        drive_name_marked = False
 
         if drive_file is not None:
             fid = drive_file["id"]
@@ -3258,29 +3262,70 @@ def find_unpublished_guidelines(
             rec = recorded_files.get(fid, {}) if isinstance(recorded_files.get(fid), dict) else {}
             local_status = str(rec.get("status", "IN_DRIVE")).upper()
             drive_app_status = str((drive_file.get("appProperties") or {}).get("status", "")).lower()
+            drive_name_marked = bool(_PUBLISHED_HEADER_TAG_RE.search(str(drive_file.get("name", ""))))
 
-            if (
-                local_status in {"PUBLISHED", "DISCARDED"}
-                or drive_app_status == "published"
-                or bool(_PUBLISHED_HEADER_TAG_RE.search(str(drive_file.get("name", ""))))
-            ):
-                continue
+        header_key = _normalize_match_text(_strip_published_marker(entry.header))
+        is_published = False
+        published_reason = ""
+        if entry.is_marked_published:
+            is_published = True
+            published_reason = "Marcada [PUBLICADO] en Pautas"
+        elif header_key in published_headers_clean or _normalize_match_text(entry.header) in published_headers:
+            is_published = True
+            published_reason = "Registrada como publicada en historial"
+        elif local_status == "PUBLISHED":
+            is_published = True
+            published_reason = "Registrada como publicada en estado"
+        elif local_status == "DISCARDED":
+            is_published = True
+            published_reason = "Marcada como descartada en estado"
+        elif drive_app_status == "published":
+            is_published = True
+            published_reason = "Archivo marcado como publicado en Drive"
+        elif drive_name_marked:
+            is_published = True
+            published_reason = "Nombre de archivo marcado [PUBLICADO]"
+        elif _entry_matches_ig_post(entry, ig_posts):
+            is_published = True
+            published_reason = "Coincide con publicación activa en Instagram"
 
-        if _entry_matches_ig_post(entry, ig_posts):
-            continue
-
-        is_overdue = bool(entry.scheduled_dt is not None and entry.scheduled_dt < now)
-        unpublished.append(
+        is_overdue = bool(not is_published and entry.scheduled_dt is not None and entry.scheduled_dt < now)
+        items.append(
             UnpublishedGuidelineItem(
                 entry=entry,
                 drive_file=drive_file,
                 local_status=local_status,
                 is_overdue=is_overdue,
                 has_active_job=has_active_job,
+                is_published=is_published,
+                published_reason=published_reason,
             )
         )
 
-    return unpublished
+    return items
+
+
+def find_unpublished_guidelines(
+    guidelines_text: str,
+    month_files: list[dict[str, Any]],
+    state_path: Path | str | None = None,
+    recent_ig_media: list[dict[str, Any]] | None = None,
+    active_scheduler_file_ids: set[str] | None = None,
+    reference_now: datetime | None = None,
+) -> list[UnpublishedGuidelineItem]:
+    """Return `Pautas` entries that do not appear published yet in state, Drive, or Instagram."""
+    return [
+        item
+        for item in inspect_guidelines(
+            guidelines_text=guidelines_text,
+            month_files=month_files,
+            state_path=state_path,
+            recent_ig_media=recent_ig_media,
+            active_scheduler_file_ids=active_scheduler_file_ids,
+            reference_now=reference_now,
+        )
+        if not item.is_published
+    ]
 
 
 def update_entry_in_monthly_doc(

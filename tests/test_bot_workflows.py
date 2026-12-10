@@ -2546,6 +2546,66 @@ class TestTelegramVideoSubmissionAndSmartRepublicar(unittest.IsolatedAsyncioTest
             self.assertIn("@nelhealthcoachoficial", status_out)
             self.assertNotIn("publish_854ceadc7c", status_out)
 
+    async def test_pautas_list_shows_view_all_toggle_and_allows_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl._send_long_html_message = AsyncMock()
+            bot_ctrl._send_admin_message = AsyncMock()
+
+            doc_text = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. DOMINADAS [PUBLICADO]\n"
+                "Fecha: Lunes 07/12/2026\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Fuerza\nCaption: Fuerza real después de los 50.\nHashtags: #a #b #c #d #e\n\n"
+                "02. PRIMITIVOS\n"
+                "Fecha: Viernes 11/12/2026\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Biología\nCaption: Biología primitiva moderna.\nHashtags: #a #b #c #d #e\n"
+            )
+            month_files = [
+                {"id": "f_dom", "name": "01. DOMINADAS.mp4", "mimeType": "video/mp4"},
+                {"id": "f_prim", "name": "02. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+            ]
+
+            with patch(
+                "telegram_bot.ensure_current_month_folder",
+                return_value=MonthFolderResolution("m12", False),
+            ), patch(
+                "telegram_bot.get_monthly_guidelines", return_value=doc_text
+            ), patch(
+                "telegram_bot.list_month_media_files", return_value=month_files
+            ), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                await bot_ctrl._render_pautas_list_and_send(show_all=False)
+                msg_unpub = bot_ctrl._send_long_html_message.call_args.args[0]
+                markup_unpub = bot_ctrl._send_long_html_message.call_args.kwargs["reply_markup"]
+                self.assertIn("02. PRIMITIVOS", msg_unpub)
+                self.assertIn("Omitidas por ya publicadas (1)", msg_unpub)
+                cb_datas = [b.callback_data for row in markup_unpub.inline_keyboard for b in row]
+                self.assertIn("pauta_show_all:1", cb_datas)
+
+                await bot_ctrl._render_pautas_list_and_send(show_all=True)
+                msg_all = bot_ctrl._send_long_html_message.call_args.args[0]
+                self.assertIn("Todas las pautas en", msg_all)
+                self.assertIn("01. DOMINADAS [PUBLICADO]", msg_all)
+                self.assertIn("02. PRIMITIVOS", msg_all)
+
+                query = MagicMock()
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=1001),
+                    effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                )
+                with patch(
+                    "telegram_bot.unmark_entry_published_in_monthly_doc", return_value="docs_api"
+                ) as unmark_doc, patch(
+                    "telegram_bot.clear_drive_file_published"
+                ) as clear_drv:
+                    await bot_ctrl._handle_pauta_callback(upd, query, "pauta_reopen", "p0")
+                    unmark_doc.assert_called_once()
+                    clear_drv.assert_called_once()
+                    reopen_text = bot_ctrl._send_admin_message.call_args.kwargs["text"]
+                    self.assertIn("Reabierta por Julio José Adam Martínez", reopen_text)
+
 
 if __name__ == "__main__":
     unittest.main()

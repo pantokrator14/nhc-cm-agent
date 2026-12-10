@@ -859,6 +859,76 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(st["files"]["f_fit"]["name"], "02. FITONCIDAS.mp4")
             self.assertEqual(st["files"]["f_fit"]["doc_header"], "02. FITONCIDAS")
 
+    def test_entry_matches_ig_post_avoids_brand_hashtag_false_positives_and_inspects_all(self) -> None:
+        primitivos = drive_service.GuidelineEntry(
+            header="10. PRIMITIVOS",
+            post_category="MAIN",
+            short_title="PRIMITIVOS",
+            fecha_raw="Viernes 11/12/2026",
+            horario_raw="19:30 hrs",
+            scheduled_dt=None,
+            ads_raw="No.",
+            promote_in_ads=False,
+            ads_daily_budget_usd=0.0,
+            ads_duration_days=0,
+            hook_title="Biología ancestral",
+            caption=(
+                "¿Sientes cansancio crónico o neblina mental después de los 40? "
+                "Eres un ser con biología ancestral viviendo en un mundo artificial. "
+                "Guarda este video y compártelo con alguien de tu familia que lo necesite. "
+                "Tu comida es tu mejor medicina real."
+            ),
+            hashtags="#nelhealthcoach #saludmetabolica #nutricionancestral #longevidadsaludable #vitalidad",
+            has_keyword_cta=True,
+            keyword="PRIMITIVO",
+            target_link="",
+            raw_block="",
+        )
+        # Unrelated DOMINADAS post sharing all 4 brand hashtags + common CTA/health vocabulary (~37%)
+        dominadas_ig = [
+            {
+                "id": "ig_dom",
+                "caption": (
+                    "¿Crees que después de los 50 o 60 años ya es tarde para ganar fuerza real? "
+                    "Esta barra fija cumple un año en casa. Recuperar energía y vitalidad para alguien de tu familia. "
+                    "Guarda este video y compártelo cuando quieras mejorar tu cuerpo. "
+                    "Comenta la palabra FUERZA y te envío el mensaje privado. Recuerda comida real mejor medicina. "
+                    "#nelhealthcoach #saludmetabolica #nutricionancestral #longevidadsaludable #calistenia"
+                ),
+            }
+        ]
+        self.assertFalse(drive_service._entry_matches_ig_post(primitivos, dominadas_ig))
+
+        # Inspect returns both published and unpublished entries with reasons
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "state.json"
+            doc_text = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. DOMINADAS [PUBLICADO]\n"
+                "Fecha: Lunes 07/12/2026\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Fuerza\nCaption: ¿Crees que después de los 50 o 60 años ya es tarde para ganar fuerza real?\n"
+                "Hashtags: #nelhealthcoach #calistenia\n\n"
+                "02. PRIMITIVOS\n"
+                "Fecha: Viernes 11/12/2026\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Biología ancestral\nCaption: ¿Sientes cansancio crónico o neblina mental después de los 40?\n"
+                "Hashtags: #nelhealthcoach #saludmetabolica #nutricionancestral #longevidadsaludable\n"
+            )
+            files = [
+                {"id": "f1", "name": "01. DOMINADAS.mp4", "mimeType": "video/mp4"},
+                {"id": "f2", "name": "02. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+            ]
+            all_items = drive_service.inspect_guidelines(
+                guidelines_text=doc_text,
+                month_files=files,
+                state_path=state_path,
+                recent_ig_media=dominadas_ig,
+            )
+            self.assertEqual(len(all_items), 2)
+            self.assertTrue(all_items[0].is_published)
+            self.assertIn("PUBLICADO", all_items[0].published_reason)
+            self.assertFalse(all_items[1].is_published)
+            self.assertEqual(all_items[1].entry.header, "02. PRIMITIVOS")
+
 
 if __name__ == "__main__":
     unittest.main()
