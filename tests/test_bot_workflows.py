@@ -2606,6 +2606,71 @@ class TestTelegramVideoSubmissionAndSmartRepublicar(unittest.IsolatedAsyncioTest
                     reopen_text = bot_ctrl._send_admin_message.call_args.kwargs["text"]
                     self.assertIn("Reabierta por Julio José Adam Martínez", reopen_text)
 
+    async def test_cmd_calendario_distinguishes_queued_vs_unscheduled_doc_entries(self) -> None:
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl._send_long_html_message = AsyncMock()
+            now = bot_ctrl._get_reference_now()
+            day_queued = now + timedelta(days=1)
+            day_unsched = now + timedelta(days=2)
+
+            doc_text = (
+                "=== PAUTAS DEL MES ===\n"
+                "01. EN COLA\n"
+                f"Fecha: {day_queued.strftime('%d/%m/%Y')}\nHorario: 07:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Uno\nCaption: Texto uno.\nHashtags: #a #b #c #d #e\n\n"
+                "02. SOLO EN DOC\n"
+                f"Fecha: {day_unsched.strftime('%d/%m/%Y')}\nHorario: 19:30 hrs\nPauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Dos\nCaption: Texto dos.\nHashtags: #a #b #c #d #e\n"
+            )
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="EN COLA",
+                hook_title="Uno",
+                caption="Texto uno.",
+                hashtags="#a #b #c #d #e",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=day_queued.replace(hour=7, minute=30, second=0, microsecond=0).isoformat(),
+                schedule_reasoning="R",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="No",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+            )
+            bot_ctrl.pending_proposals["job_q"] = ProposalSession(
+                proposal_id="job_q",
+                month_folder_id="m12",
+                file_metadata={"id": "fq", "name": "01. EN COLA.mp4"},
+                guidelines_text=doc_text,
+                proposal=prop,
+                status="scheduled",
+                doc_header="01. EN COLA",
+            )
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+            )
+            with patch(
+                "telegram_bot.ensure_current_month_folder",
+                return_value=MonthFolderResolution("m12", False),
+            ), patch("telegram_bot.get_monthly_guidelines", return_value=doc_text):
+                await bot_ctrl.cmd_calendario(upd, SimpleNamespace())
+
+            cal_out = bot_ctrl._send_long_html_message.call_args.args[0]
+            self.assertIn("🕒 01. EN COLA (07:30 · en cola)", cal_out)
+            self.assertIn("⚠️ 02. SOLO EN DOC (19:30 · SIN PROGRAMAR, usa /pautas)", cal_out)
+
 
 if __name__ == "__main__":
     unittest.main()

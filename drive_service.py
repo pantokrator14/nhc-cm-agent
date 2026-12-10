@@ -3953,25 +3953,31 @@ def resequence_month_guidelines_and_drive(
         except Exception as snap_exc:
             logger.debug("No se pudo refrescar snapshot tras resecuenciar %s: %s", month_folder_id, snap_exc)
 
+    if plan:
         path = _get_state_path(state_path)
         with _STATE_LOCK:
             try:
                 st = _read_state_unlocked(path)
             except DriveServiceError:
                 st = _empty_state()
+            state_dirty = False
             norm_old_to_new = {_normalize_match_text(k): v for k, v in header_map.items()}
             for item in plan:
                 fid = str(item["file_id"])
                 if not fid or fid not in st["files"]:
                     continue
                 rec = st["files"][fid]
-                if item["target_drive_name"]:
-                    rec["name"] = item["target_drive_name"]
+                target_dname = str(item["target_drive_name"] or "")
+                if target_dname and rec.get("name") != target_dname:
+                    rec["name"] = target_dname
+                    state_dirty = True
                 clean_new_hdr = _strip_published_marker(str(item["new_header"]))
-                if rec.get("doc_header"):
+                if rec.get("doc_header") and rec.get("doc_header") != clean_new_hdr:
                     rec["doc_header"] = clean_new_hdr
-                if rec.get("matched_entry"):
+                    state_dirty = True
+                if rec.get("matched_entry") and rec.get("matched_entry") != clean_new_hdr:
                     rec["matched_entry"] = clean_new_hdr
+                    state_dirty = True
             for pub_key in list(st.get("published_guideline_headers", {}).keys()):
                 if pub_key in norm_old_to_new:
                     new_clean = norm_old_to_new[pub_key]
@@ -3980,6 +3986,7 @@ def resequence_month_guidelines_and_drive(
                         entry_meta = st["published_guideline_headers"].pop(pub_key)
                         entry_meta["header"] = new_clean
                         st["published_guideline_headers"][new_pub_key] = entry_meta
+                        state_dirty = True
             for pid, payload in list(st.get("scheduled_sessions", {}).items()):
                 if not isinstance(payload, dict):
                     continue
@@ -3987,12 +3994,19 @@ def resequence_month_guidelines_and_drive(
                 sfid = str(fmeta.get("id", ""))
                 matched_plan = next((p for p in plan if p["file_id"] == sfid), None)
                 if matched_plan is not None:
-                    if matched_plan["target_drive_name"]:
-                        fmeta["name"] = matched_plan["target_drive_name"]
+                    target_dname = str(matched_plan["target_drive_name"] or "")
+                    if target_dname and fmeta.get("name") != target_dname:
+                        fmeta["name"] = target_dname
+                        state_dirty = True
                     clean_new_hdr = _strip_published_marker(str(matched_plan["new_header"]))
-                    payload["doc_header"] = clean_new_hdr
-                    payload["existing_doc_header"] = clean_new_hdr
-            _save_state_unlocked(st, path)
+                    if payload.get("doc_header") != clean_new_hdr:
+                        payload["doc_header"] = clean_new_hdr
+                        state_dirty = True
+                    if payload.get("existing_doc_header") != clean_new_hdr:
+                        payload["existing_doc_header"] = clean_new_hdr
+                        state_dirty = True
+            if state_dirty:
+                _save_state_unlocked(st, path)
 
     return {
         "doc_updated": doc_updated,

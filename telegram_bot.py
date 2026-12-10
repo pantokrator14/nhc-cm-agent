@@ -4428,26 +4428,28 @@ class NelHealthCoachBot:
             return
         await update.effective_message.reply_text(
             "🤖 <b>Agente @nelhealthcoach activo</b>\n\n"
-            f"Reviso la carpeta mensual actual en Google Drive cada <b>{self.poll_interval_minutes} minutos</b> "
-            "(Reels, Imágenes y Carruseles) y reenvío comentarios/DMs de Instagram con respuestas asistidas "
-            f"desde el webhook (puerto <b>{self.settings.webhook_port}</b>).\n"
-            "Comandos disponibles:\n"
-            "• /resumen — Ver resumen corto de pendientes del día con paso a paso y botones\n"
-            "• /status — Ver estado técnico, propuestas sin aprobar y la cola exacta programada\n"
-            "• /pautas — Listar pautas del Doc aún sin publicar (editar fecha, caption, Ads o programar)\n"
-            "• /republicar — Listar pautas atrasadas y publicaciones borradas de IG para reabrir/reprogramar\n"
-            "• /check — Escanear Publicaciones en Drive ahora y proponer archivos nuevos\n"
-            "• Enviar video (≤20 MB) por chat — Con caption opcional (se conserva tal cual) para armar la pauta y subirlo a Publicaciones\n"
-            "• /mensajes (o /dms) — Consultar DMs y solicitudes de mensajes en Instagram (últimos 30 días)\n"
-            "• /cancelar — Cancelar en lote publicaciones programadas en cola y/o propuestas sin aprobar\n"
-            "• /calendario — Ver agenda editorial de los próximos 14 días y huecos libres\n"
-            "• /recursos — Escanear y listar archivos en Guías PDF y recursos en Drive\n"
-            "• /sugerencias (o /suggest, /tendencias) — Analizar tendencias actuales y sugerir nuevas ideas virales\n"
-            "• /guion [tema] — Generar un guion hablado listo para grabar y guardarlo en Drive\n"
+            f"Reviso <code>Publicaciones</code> en Google Drive cada <b>{self.poll_interval_minutes} min</b> "
+            f"y atiendo comentarios/DMs desde el webhook (puerto <b>{self.settings.webhook_port}</b>).\n\n"
+            "📌 <b>Control diario y agenda</b>\n"
+            "• /resumen — Qué tienes pendiente hoy con paso a paso y botones\n"
+            "• /status — <b>Cola automática del bot</b>: solo lo que se va a publicar solo y cuándo (si no aparece aquí, NO está programado)\n"
+            "• /calendario — <b>Mapa de 14 días</b>: muestra qué días ya tienen envío en cola (🕒), cuáles están solo en el Doc sin programar (⚠️) y huecos libres (⬜)\n\n"
+            "✏️ <b>Pautas y videos</b>\n"
+            "• /pautas — <b>Ver/editar el Doc Pautas</b>: lista pautas sin publicar (y botón <i>Ver todas</i> para ver las publicadas, reabrir o programar)\n"
+            "• /check — <b>Buscar videos NUEVOS en Drive</b>: escanea <code>Publicaciones</code> por archivos que aún NO tienen pauta en el Doc\n"
+            "• /republicar — <b>Rescatar atrasadas o borradas de IG</b> para reabrirlas y volver a programar\n"
+            "• /cancelar — Quitar publicaciones de la cola o descartar propuestas\n"
+            "• <b>Enviar video (≤20 MB) por chat</b> — Con caption opcional (se conserva tal cual) para armar la pauta y subirlo directo a <code>Publicaciones</code>\n\n"
+            "💬 <b>Interacción y creación</b>\n"
+            "• /mensajes (o /dms) — Consultar DMs y solicitudes de mensajes en IG\n"
+            "• /recursos — Escanear y listar archivos en <code>Guías PDF y recursos</code>\n"
+            "• /sugerencias (o /suggest) — Analizar tendencias y sugerir ideas virales\n"
+            "• /guion [tema] — Generar guion hablado listo para grabar y guardarlo en Drive\n\n"
+            "📊 <b>Métricas y sistema</b>\n"
             "• /metricas [anterior | semana N | fecha] — Generar informe semanal en Google Docs\n"
-            "• /captures — Ver captures de estadísticas de TikTok guardados (o envía fotos al chat)\n"
-            "• /token — Verificar vigencia y renovar META_ACCESS_TOKEN\n"
-            "• /id — Ver tu Chat ID personal con este bot",
+            "• /captures — Ver captures de estadísticas de TikTok guardados\n"
+            "• /token — Verificar vigencia y renovar <code>META_ACCESS_TOKEN</code>\n"
+            "• /id — Ver tu Chat ID personal",
             parse_mode=ParseMode.HTML,
         )
 
@@ -4950,26 +4952,57 @@ class NelHealthCoachBot:
             return
 
         entries = parse_guidelines_entries(guidelines_text, default_tz=now.tzinfo)
-        by_date: dict[str, list[str]] = {}
+        active_sessions = [
+            s for s in self.pending_proposals.values() if s.status in {"scheduled", "publishing"}
+        ]
+        scheduled_headers = {
+            _normalize_match_text(_strip_published_marker(s.existing_doc_header or s.doc_header))
+            for s in active_sessions
+            if (s.existing_doc_header or s.doc_header)
+        }
+        scheduled_titles = {
+            _normalize_match_text(s.proposal.short_title)
+            for s in active_sessions
+            if s.proposal.short_title
+        }
+
+        by_date: dict[str, list[tuple[str, str]]] = {}
+        seen_norm_entries: set[str] = set()
         for entry in entries:
-            if entry.scheduled_dt is not None:
-                dkey = entry.scheduled_dt.strftime("%Y-%m-%d")
-                hora = entry.scheduled_dt.strftime("%H:%M")
-                by_date.setdefault(dkey, []).append(f"{entry.header} ({hora})")
+            if entry.scheduled_dt is None:
+                continue
+            dkey = entry.scheduled_dt.strftime("%Y-%m-%d")
+            hora = entry.scheduled_dt.strftime("%H:%M")
+            norm_hdr = _normalize_match_text(_strip_published_marker(entry.header))
+            norm_title = _normalize_match_text(entry.short_title)
+            seen_norm_entries.add(norm_hdr)
+            if entry.is_marked_published:
+                by_date.setdefault(dkey, []).append(("pub", f"✅ {entry.header} ({hora} · publicada)"))
+            elif norm_hdr in scheduled_headers or (norm_title and norm_title in scheduled_titles):
+                by_date.setdefault(dkey, []).append(("queued", f"🕒 {entry.header} ({hora} · en cola)"))
+            else:
+                by_date.setdefault(dkey, []).append(
+                    ("unscheduled", f"⚠️ {entry.header} ({hora} · SIN PROGRAMAR, usa /pautas)")
+                )
 
-        for sess in self.pending_proposals.values():
-            if sess.status in {"scheduled", "publishing"}:
-                try:
-                    sdt = datetime.fromisoformat(sess.proposal.scheduled_time)
-                    dkey = sdt.strftime("%Y-%m-%d")
-                    label = sess.existing_doc_header or sess.proposal.short_title
-                    entry_txt = f"{label} ({sdt.strftime('%H:%M')} - en cola)"
-                    if entry_txt not in by_date.get(dkey, []):
-                        by_date.setdefault(dkey, []).append(entry_txt)
-                except ValueError:
-                    pass
+        for sess in active_sessions:
+            try:
+                sdt = datetime.fromisoformat(sess.proposal.scheduled_time)
+            except ValueError:
+                continue
+            dkey = sdt.strftime("%Y-%m-%d")
+            label = sess.existing_doc_header or sess.doc_header or sess.proposal.short_title
+            if _normalize_match_text(_strip_published_marker(label)) in seen_norm_entries:
+                continue
+            by_date.setdefault(dkey, []).append(
+                ("queued", f"🕒 {label} ({sdt.strftime('%H:%M')} · en cola)")
+            )
 
-        lines = [f"📅 <b>Calendario Editorial (próximos 14 días)</b>", ""]
+        lines = [
+            "📅 <b>Calendario Editorial (próximos 14 días)</b>",
+            "<i>🕒 En cola = el bot la publicará solo | ⚠️ Sin programar = solo escrita en el Doc | ⬜ Hueco libre</i>",
+            "",
+        ]
         for offset in range(14):
             day_dt = now + timedelta(days=offset)
             wd = day_dt.weekday()
@@ -4983,9 +5016,12 @@ class NelHealthCoachBot:
             dkey = day_dt.strftime("%Y-%m-%d")
             items = by_date.get(dkey, [])
             if items:
-                joined = ", ".join(html.escape(i) for i in items)
+                has_unscheduled = any(kind == "unscheduled" for kind, _ in items)
+                has_queued = any(kind == "queued" for kind, _ in items)
+                day_icon = "⚠️" if has_unscheduled and not has_queued else ("🕒" if has_queued else "✅")
+                joined = "; ".join(html.escape(txt) for _, txt in items)
                 lines.append(
-                    f"✅ <b>{SPANISH_WEEKDAYS[wd]} {day_dt.strftime('%d/%m')}</b> [{expected_slot}]: {joined}"
+                    f"{day_icon} <b>{SPANISH_WEEKDAYS[wd]} {day_dt.strftime('%d/%m')}</b> [{expected_slot}]: {joined}"
                 )
             else:
                 lines.append(

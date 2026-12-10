@@ -558,22 +558,22 @@ async def run_agent(settings: Settings) -> None:
         try:
             await application.bot.set_my_commands(
                 [
-                    BotCommand("resumen", "Ver resumen corto de pendientes y paso a paso"),
-                    BotCommand("status", "Ver estado técnico, propuestas y cola programada"),
-                    BotCommand("pautas", "Listar pautas del Doc aún sin publicar"),
-                    BotCommand("republicar", "Listar atrasadas y borradas en IG para reabrir"),
-                    BotCommand("check", "Escanear Publicaciones en Drive y proponer nuevos"),
-                    BotCommand("mensajes", "Consultar DMs y solicitudes de mensajes en IG"),
-                    BotCommand("cancelar", "Cancelar publicaciones en cola o propuestas"),
-                    BotCommand("calendario", "Ver agenda de 14 días y huecos libres"),
-                    BotCommand("recursos", "Ver y escanear Guías PDF y recursos en Drive"),
-                    BotCommand("sugerencias", "Analizar tendencias y sugerir ideas virales"),
-                    BotCommand("guion", "Generar guion listo para grabar y guardarlo en Drive"),
-                    BotCommand("metricas", "Generar informe semanal (opcional: anterior o semana N)"),
-                    BotCommand("captures", "Ver captures de estadísticas de TikTok guardados"),
-                    BotCommand("token", "Verificar vigencia y renovar META_ACCESS_TOKEN"),
-                    BotCommand("id", "Ver tu Chat ID personal con este bot"),
-                    BotCommand("help", "Mostrar ayuda y descripción real de cada comando"),
+                    BotCommand("resumen", "Qué falta hacer hoy (pendientes + paso a paso)"),
+                    BotCommand("status", "Cola automática de envíos del bot y salud Meta"),
+                    BotCommand("calendario", "Agenda 14 días: qué está en cola vs sin programar"),
+                    BotCommand("pautas", "Ver y editar pautas ya creadas en el Doc Pautas"),
+                    BotCommand("check", "Buscar videos NUEVOS en Drive sin pauta aún"),
+                    BotCommand("republicar", "Resubir borradas de IG o pautas atrasadas"),
+                    BotCommand("cancelar", "Quitar envíos de la cola o descartar propuestas"),
+                    BotCommand("mensajes", "Ver DMs y solicitudes de mensajes en IG"),
+                    BotCommand("recursos", "Ver y escanear Guías PDF en Drive"),
+                    BotCommand("sugerencias", "Ideas virales según tendencias"),
+                    BotCommand("guion", "Crear un guion hablado y guardarlo en Drive"),
+                    BotCommand("metricas", "Generar informe semanal de métricas"),
+                    BotCommand("captures", "Ver captures de TikTok guardados"),
+                    BotCommand("token", "Ver vigencia y renovar token de Meta"),
+                    BotCommand("id", "Ver tu Chat ID de Telegram"),
+                    BotCommand("help", "Guía simple: para qué sirve cada comando"),
                 ]
             )
             await bot_controller._send_admin_message(
