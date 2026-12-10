@@ -704,6 +704,16 @@ def _default_dm_message(
     return ensure_dm_website_cta(base, clean_site)
 
 
+_KEYWORD_REFERENCE_RE = re.compile(
+    r"\b(?:comenta|escribe|env[ií]a|responde|palabra\s+clave|dm|al\s+privado|mensaje\s+directo|mensaje\s+privado)\b",
+    re.IGNORECASE,
+)
+
+
+def _caption_references_keyword(text: str) -> bool:
+    return bool(_KEYWORD_REFERENCE_RE.search(text or ""))
+
+
 def _normalize_proposal(
     proposal: PostProposal,
     file_metadata: dict[str, Any],
@@ -711,6 +721,7 @@ def _normalize_proposal(
     *,
     allow_story_override: bool = False,
     website_url: str = DEFAULT_WEBSITE_URL,
+    fixed_caption: str = "",
 ) -> PostProposal:
     media_type = _normalize_media_type(
         proposal.media_type,
@@ -728,8 +739,11 @@ def _normalize_proposal(
     if parsed_dt.tzinfo is None:
         parsed_dt = parsed_dt.replace(tzinfo=reference_now.tzinfo)
 
-    keyword = proposal.keyword.strip().upper() if proposal.has_keyword_cta else ""
-    has_cta = bool(proposal.has_keyword_cta and keyword)
+    fixed_cap_clean = fixed_caption.strip()
+    caption_has_kw_ref = _caption_references_keyword(fixed_cap_clean) if fixed_cap_clean else True
+
+    keyword = proposal.keyword.strip().upper() if (proposal.has_keyword_cta and caption_has_kw_ref) else ""
+    has_cta = bool(proposal.has_keyword_cta and keyword and caption_has_kw_ref)
     clean_site = website_url.strip() or DEFAULT_WEBSITE_URL
     target_link = proposal.target_link.strip() if has_cta else ""
     if has_cta and not target_link:
@@ -769,7 +783,14 @@ def _normalize_proposal(
         )
         post_category = "MAIN"
 
-    if media_type == "STORIES":
+    if fixed_cap_clean:
+        clean_caption = fixed_cap_clean
+        clean_hashtags = (
+            ""
+            if media_type == "STORIES"
+            else normalize_hashtags(proposal.hashtags, max_count=MAX_INSTAGRAM_HASHTAGS)
+        )
+    elif media_type == "STORIES":
         clean_caption = re.sub(r"(?<!\S)#[\wáéíóúüñÁÉÍÓÚÜÑ]+", "", proposal.caption).strip()
         clean_hashtags = ""
     else:
@@ -995,6 +1016,7 @@ def generate_post_proposal(
     dm_learning_context: str = "",
     website_url: str = DEFAULT_WEBSITE_URL,
     resources_context: str = "",
+    fixed_caption: str = "",
 ) -> PostProposal:
     """Analyze the actual media file (when provided) + guidelines + live trends and propose a post."""
     now = current_time or datetime.now(resolve_timezone())
@@ -1033,6 +1055,17 @@ def generate_post_proposal(
         if resources_context and resources_context.strip()
         else ""
     )
+    fixed_cap_clean = fixed_caption.strip()
+    fixed_caption_section = (
+        f"\n=== CAPTION YA APROBADO POR EL EQUIPO (OBLIGATORIO DEJAR TAL CUAL) ===\n"
+        f"{fixed_cap_clean}\n"
+        "REGLAS ESTRICTAS PARA ESTE CAPTION:\n"
+        "- Devuelve `caption` EXACTAMENTE igual al texto de arriba, sin cambiar ni agregar frases.\n"
+        "- Si el texto NO menciona ninguna palabra clave ni invita a comentar/escribir para recibir un DM, "
+        "pon `has_keyword_cta = false` y deja `keyword`, `target_link`, `dm_message` y `public_reply_text` vacíos.\n"
+        if fixed_cap_clean
+        else ""
+    )
 
     prompt = (
         f"Fecha y hora actual de referencia: {now.isoformat()}\n"
@@ -1041,17 +1074,19 @@ def generate_post_proposal(
         f"=== TENDENCIAS ACTUALES EN REDES SOCIALES (REELS/TIKTOK/SHORTS) ===\n{trends_section}\n"
         f"{memory_section}"
         f"{dm_learning_section}"
-        f"{resources_section}\n"
+        f"{resources_section}"
+        f"{fixed_caption_section}\n"
         f"=== PAUTAS DEL MES (REFERENCIA DE ESTILO, MARCA Y PUBLICACIONES EXISTENTES) ===\n{guidelines_text}\n\n"
         f"=== METADATOS DEL ARCHIVO EN DRIVE ===\n{file_meta_json}\n\n"
         "Analiza visualmente el archivo multimedia adjunto (si está disponible) y genera una propuesta inteligente:\n"
         "- Si el nombre del archivo empieza o viene marcado como Historia (`historia ...`, `story ...`, `(HISTORIA)`), clasifícalo OBLIGATORIAMENTE como `media_type = \"STORIES\"` (NUNCA `REELS`, ni TikTok, ni Ads).\n"
         "- Si NO es una Historia, verifica primero si es un video grabado por Manuel Martínez (persona hablando a cámara) -> OBLIGATORIAMENTE `MAIN` en Lun/Mié/Vie (`REELS`).\n"
         "- Solo usa `PRO_TIP` (Mar/Jue/Sáb) si es un video corto de textos e imágenes estáticas tipo carrusel automático SIN persona a cámara, o una imagen vertical de texto.\n"
-        "- Adapta obligatoriamente (tanto para videos como para imágenes nuevas) el gancho (`hook_title`), el enfoque del `caption`, el `trend_alignment` y los hashtags para que esta pauta automática siga las tendencias actuales del momento y gane seguidores orgánicos.\n"
+        "- Adapta obligatoriamente (tanto para videos como para imágenes nuevas) el gancho (`hook_title`), el enfoque del `caption` (salvo que venga un CAPTION YA APROBADO que debes respetar tal cual), el `trend_alignment` y los hashtags para que esta pauta automática siga las tendencias actuales del momento y gane seguidores orgánicos.\n"
         "- Razona la mejor fecha y hora sin copiar ciegamente horas fijas anteriores.\n"
         "- OBLIGATORIO: Entrega exactamente 5 hashtags (NUNCA más de 5) en `hashtags`, y NO pongas hashtags dentro de `caption`.\n"
-        f"- OBLIGATORIO para DM (`dm_message`): si no hay un PDF específico para esa pauta, cierra el DM con un llamado a la acción atractivo invitando a visitar {website_url.strip() or DEFAULT_WEBSITE_URL} (con el enlace al final). Si sí hay un PDF, entrega el recurso y también invita a visitar {website_url.strip() or DEFAULT_WEBSITE_URL}.\n"
+        "- OBLIGATORIO para DM (`dm_message`): si viene un CAPTION YA APROBADO sin referencia a palabras clave o DM, NO inventes palabras clave (`has_keyword_cta = false`). De lo contrario, "
+        f"si no hay un PDF específico para esa pauta, cierra el DM con un llamado a la acción atractivo invitando a visitar {website_url.strip() or DEFAULT_WEBSITE_URL} (con el enlace al final). Si sí hay un PDF, entrega el recurso y también invita a visitar {website_url.strip() or DEFAULT_WEBSITE_URL}.\n"
         "- Decide si amerita promoción en Meta Ads con presupuesto y duración sugeridos."
     )
 
@@ -1108,7 +1143,13 @@ def generate_post_proposal(
     else:
         raise GeminiAgentError("Gemini devolvió una respuesta vacía.")
 
-    return _normalize_proposal(proposal, file_metadata, now, website_url=website_url)
+    return _normalize_proposal(
+        proposal,
+        file_metadata,
+        now,
+        website_url=website_url,
+        fixed_caption=fixed_caption,
+    )
 
 
 def revise_post_proposal(

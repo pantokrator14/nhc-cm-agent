@@ -42,6 +42,8 @@ from drive_service import (
     GoogleOAuthStatus,
     TempPublicLink,
     UnpublishedGuidelineItem,
+    _entry_matches_ig_post,
+    _match_entry_to_drive_file,
     _normalize_match_text,
     _strip_published_marker,
     append_entry_to_monthly_doc,
@@ -100,6 +102,7 @@ from drive_service import (
     remove_tiktok_weekly_captures_batch,
     rename_drive_file,
     resolve_metrics_reference_dt,
+    resolve_month_publications_folder_id,
     revoke_public_permission,
     save_guideline_month_snapshot,
     save_performance_memory,
@@ -111,6 +114,7 @@ from drive_service import (
     unmark_guideline_snapshot_published,
     update_entry_in_monthly_doc,
     update_resource_summary,
+    upload_file_to_drive,
     upsert_guideline_entry_snapshot,
 )
 from gemini_agent import (
@@ -145,6 +149,7 @@ from meta_ads_service import (
 from meta_publisher import (
     MetaTokenStatus,
     check_and_refresh_meta_token,
+    check_instagram_media_exists,
     fetch_instagram_dm_messages_detailed,
     fetch_instagram_dm_messages_with_status,
     fetch_instagram_media_context,
@@ -167,7 +172,16 @@ from tiktok_publisher import (
 logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB Telegram Bot API download cap
 MAX_MULTIMODAL_DOWNLOAD_BYTES = 500 * 1024 * 1024  # 500 MB
+
+
+def _drive_file_link_html(file_id: str, label: str) -> str:
+    clean_id = (file_id or "").strip()
+    clean_label = label or clean_id or "Archivo"
+    if clean_id and not clean_id.startswith("tg_pending_"):
+        return f'<a href="https://drive.google.com/file/d/{html.escape(clean_id)}/view">{html.escape(clean_label)}</a>'
+    return f"<code>{html.escape(clean_label)}</code>"
 
 
 @dataclass(slots=True)
@@ -413,7 +427,12 @@ def _format_proposal_html(
     tiktok_configured: bool = False,
 ) -> str:
     p = session.proposal
-    filename = html.escape(str(session.file_metadata.get("name", "Sin nombre")))
+    raw_fname = str(session.file_metadata.get("name", "Sin nombre"))
+    filename = (
+        f"{html.escape(raw_fname)} <i>(se subirá a Drive al aprobar)</i>"
+        if session.file_metadata.get("pending_drive_upload")
+        else _drive_file_link_html(str(session.file_metadata.get("id", "")), raw_fname)
+    )
     is_carousel = _is_carousel_metadata(session.file_metadata)
     carousel_items = session.file_metadata.get("carousel_items") or []
     is_video = _is_video_metadata(session.file_metadata)
@@ -497,7 +516,7 @@ def _format_proposal_html(
             f"<b>{html.escape(header)}</b>\n\n"
             + note_block
             + doc_line
-            + f"📁 <b>Archivo:</b> <code>{filename}</code>\n"
+            + f"📁 <b>Archivo:</b> {filename}\n"
             + tech_line
             + f"🎥 <b>Contenido analizado:</b> <i>{content_summary}</i>\n"
             f"🏷️ <b>Cadencia / Título:</b> {category_label} — {short_title}\n"
@@ -521,7 +540,7 @@ def _format_proposal_html(
             f"<b>{html.escape(header)}</b>\n\n"
             + note_block
             + doc_line
-            + f"📁 <b>Archivo:</b> <code>{filename}</code>\n"
+            + f"📁 <b>Archivo:</b> {filename}\n"
             + carousel_line
             + tech_line
             + f"🎥 <b>Contenido analizado:</b> <i>{content_summary}</i>\n"
@@ -1526,6 +1545,10 @@ class NelHealthCoachBot:
             await self._handle_republish_callback(update, query, target_id)
             return
 
+        if action == "reopen_show_all":
+            await self._render_republicar_list(query.message, show_all_published=True)
+            return
+
         if action == "summary_open":
             await self._handle_summary_callback(update, query, target_id)
             return
@@ -1692,6 +1715,9 @@ class NelHealthCoachBot:
                     session,
                     scheduled_dt,
                 )
+                session.file_metadata["name"] = final_name
+                if doc_header:
+                    session.doc_header = doc_header
                 await self._record_dm_learning_if_changed(
                     session,
                     previous_dm=session.initial_dm_message,
@@ -1748,6 +1774,7 @@ class NelHealthCoachBot:
                     session,
                     scheduled_dt,
                 )
+                file_id = str(session.file_metadata.get("id", file_id))
                 session.file_metadata["name"] = final_name
                 if doc_header:
                     session.doc_header = doc_header
@@ -1758,6 +1785,12 @@ class NelHealthCoachBot:
                     sync_exc,
                 )
                 drive_sync_warnings.append(str(sync_exc))
+                if str(session.file_metadata.get("id", "")).startswith("tg_pending_"):
+                    session.status = "pending"
+                    await self.notify_error(
+                        f"No se pudo subir '{original_name}' a Google Drive, por lo que no se programó:\n{sync_exc}"
+                    )
+                    return
 
             now = datetime.now(timezone.utc)
             run_immediately = scheduled_dt.astimezone(timezone.utc) <= now
@@ -1896,7 +1929,14 @@ class NelHealthCoachBot:
         for k_cid in [k for k, v in self.awaiting_dm_edit_by_chat.items() if v == proposal_id]:
             self.awaiting_dm_edit_by_chat.pop(k_cid, None)
 
-        if not session.is_existing_guideline and session.file_metadata.get("id"):
+        if session.file_metadata.get("pending_drive_upload"):
+            local_media_raw = str(session.file_metadata.get("local_media_path", "")).strip()
+            if local_media_raw:
+                try:
+                    Path(local_media_raw).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        elif not session.is_existing_guideline and session.file_metadata.get("id"):
             await asyncio.to_thread(
                 mark_file_state,
                 session.file_metadata["id"],
@@ -2126,6 +2166,9 @@ class NelHealthCoachBot:
         )
         session.guidelines_text = latest_guidelines
 
+        is_pending_upload = bool(session.file_metadata.get("pending_drive_upload"))
+        uploaded_to_drive = False
+
         if session.is_existing_guideline and session.existing_doc_header:
             doc_header = session.existing_doc_header
             new_filename = old_name
@@ -2140,6 +2183,33 @@ class NelHealthCoachBot:
                 is_carousel=_is_carousel_metadata(session.file_metadata),
                 is_story=(p.media_type == "STORIES"),
             )
+
+        if is_pending_upload:
+            local_raw = str(session.file_metadata.get("local_media_path", "")).strip()
+            local_path = Path(local_raw)
+            pub_folder_id = resolve_month_publications_folder_id(
+                month_folder_id,
+                credentials_path=creds,
+                create_if_missing=True,
+            )
+            uploaded_meta = upload_file_to_drive(
+                local_path=local_path,
+                parent_folder_id=pub_folder_id,
+                filename=new_filename,
+                mime_type=str(session.file_metadata.get("mimeType") or "video/mp4"),
+                credentials_path=creds,
+            )
+            file_id = str(uploaded_meta["id"])
+            new_filename = str(uploaded_meta.get("name", new_filename))
+            session.file_metadata["id"] = file_id
+            session.file_metadata["name"] = new_filename
+            session.file_metadata.pop("pending_drive_upload", None)
+            session.file_metadata.pop("local_media_path", None)
+            uploaded_to_drive = True
+            try:
+                local_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         if doc_meta:
             ads_detail = p.ads_recommendation.strip()
@@ -2198,7 +2268,9 @@ class NelHealthCoachBot:
             except Exception as snap_exc:
                 logger.debug("No se pudo actualizar snapshot tras escribir Pautas: %s", snap_exc)
 
-        if session.is_existing_guideline or not file_id or new_filename == old_name:
+        if uploaded_to_drive:
+            final_name = new_filename
+        elif session.is_existing_guideline or not file_id or new_filename == old_name:
             final_name = old_name
         else:
             final_name = rename_drive_file(
@@ -2822,9 +2894,15 @@ class NelHealthCoachBot:
 
             when_parts = [p for p in (entry.fecha_raw, entry.horario_raw) if p]
             when_str = " ".join(when_parts) if when_parts else "Sin fecha"
+            drive_fid = str(item.drive_file.get("id", "")) if item.drive_file else ""
+            file_link = (
+                _drive_file_link_html(drive_fid, file_label)
+                if item.drive_file
+                else html.escape(file_label)
+            )
             lines.append(
                 f"• <b>{html.escape(entry.header)}</b> [{badge}]\n"
-                f"  📁 <code>{html.escape(file_label)}</code> | 🕒 {html.escape(when_str)}"
+                f"  📁 {file_link} | 🕒 {html.escape(when_str)}"
             )
 
             btn_icon = "⏰" if item.is_overdue else ("🕒" if item.has_active_job else "📌")
@@ -2876,10 +2954,16 @@ class NelHealthCoachBot:
                 + (f"\n✉️ <b>Mensaje DM:</b> <i>{html.escape(entry.dm_message)}</i>" if entry.dm_message else "")
             )
 
+        file_fid = str(item.drive_file.get("id", "")) if item.drive_file else ""
+        file_display_html = (
+            _drive_file_link_html(file_fid, file_name)
+            if item.drive_file
+            else f"<code>{html.escape(file_name)}</code>"
+        )
         text = (
             f"📌 <b>{html.escape(entry.header)}</b>\n\n"
             f"📊 <b>Estado:</b> {status_label}\n"
-            f"📁 <b>Archivo Drive:</b> <code>{html.escape(file_name)}</code>\n"
+            f"📁 <b>Archivo Drive:</b> {file_display_html}\n"
             f"🕒 <b>Fecha/Hora actual:</b> <code>{html.escape(when_str)}</code>\n"
             f"📣 <b>Meta Ads:</b> {html.escape(entry.ads_raw or 'Orgánico')}\n"
             f"🎯 <b>Gancho / Título:</b> {html.escape(entry.hook_title or 'N/A')}"
@@ -4136,6 +4220,7 @@ class NelHealthCoachBot:
             f"desde el webhook (puerto <b>{self.settings.webhook_port}</b>).\n"
             "Comandos disponibles:\n"
             "• /check — Escanear la carpeta del mes, detectar pautas atrasadas y proponer archivos nuevos\n"
+            "• Enviar video (≤20 MB) por chat — Con caption opcional (se conserva tal cual) para armar la pauta y subirlo a Publicaciones\n"
             "• /recursos — Escanear y listar archivos en Guías PDF y recursos en Drive\n"
             "• /mensajes (o /dms) — Revisar DMs y solicitudes de mensajes pendientes en Instagram\n"
             "• /pautas — Listar pautas del documento aún sin publicar (editar fecha, caption o publicar)\n"
@@ -5080,6 +5165,214 @@ class NelHealthCoachBot:
             await self._flush_capture_batch(chat_id, bot)
         except asyncio.CancelledError:
             return
+
+    async def handle_admin_video_submission(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Accept a Telegram video (<=20 MB) with optional exact caption, propose schedule, and upload to Drive on approval."""
+        if not self._is_authorized_admin(update):
+            return
+        message = update.effective_message
+        if message is None:
+            return
+
+        video_obj = message.video or message.document
+        if video_obj is None:
+            return
+        mime_type = str(getattr(video_obj, "mime_type", "") or "video/mp4")
+        if not mime_type.startswith("video/"):
+            return
+
+        now = self._get_reference_now()
+        year_str = now.strftime("%Y")
+        month_str = now.strftime("%m")
+        creds = self.settings.google_application_credentials
+
+        async def _reply_too_big() -> None:
+            drive_hint = ""
+            try:
+                res = await asyncio.to_thread(
+                    ensure_current_month_folder,
+                    self.settings.drive_root_folder_id,
+                    year_str,
+                    month_str,
+                    creds,
+                    True,
+                )
+                if res.folder_id:
+                    pub_id = await asyncio.to_thread(
+                        resolve_month_publications_folder_id,
+                        res.folder_id,
+                        creds,
+                        create_if_missing=True,
+                    )
+                    pub_url = f"https://drive.google.com/drive/folders/{pub_id}"
+                    drive_hint = f'\n\n📂 <a href="{pub_url}">Abrir carpeta Publicaciones ({year_str}/{month_str}) en Google Drive</a>'
+            except Exception:
+                pass
+            await message.reply_text(
+                "⚠️ Este video supera el límite de <b>20 MB</b> que permite descargar la API estándar de Telegram.\n"
+                "Súbelo directamente a la carpeta <code>Publicaciones</code> de Google Drive para que lo detecte automáticamente."
+                f"{drive_hint}",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+
+        file_size = getattr(video_obj, "file_size", None)
+        if isinstance(file_size, int) and file_size > TELEGRAM_MAX_DOWNLOAD_BYTES:
+            await _reply_too_big()
+            return
+
+        fixed_caption = (message.caption or "").strip()
+        raw_name = str(getattr(video_obj, "file_name", "") or "").strip()
+        if not raw_name:
+            slug = re.sub(r"[^A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ]+", "_", fixed_caption)[:32].strip("_")
+            raw_name = f"{slug or 'video'}_{now.strftime('%Y%m%d_%H%M')}.mp4"
+        elif "." not in Path(raw_name).name:
+            raw_name = f"{raw_name}.mp4"
+
+        status_msg = await message.reply_text(
+            f"🎬 Recibí <code>{html.escape(raw_name)}</code>. Analizando video y armando la pauta...",
+            parse_mode=ParseMode.HTML,
+        )
+
+        pending_dir = self.settings.state_file_path.parent / ".tg_pending_media"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        proposal_id = uuid.uuid4().hex[:10]
+        ext = Path(raw_name).suffix or ".mp4"
+        local_path = pending_dir / f"{proposal_id}{ext}"
+
+        try:
+            tg_file = await context.bot.get_file(video_obj.file_id)
+            await tg_file.download_to_drive(custom_path=str(local_path))
+        except TelegramError as tg_exc:
+            local_path.unlink(missing_ok=True)
+            if "too big" in str(tg_exc).lower():
+                await status_msg.delete()
+                await _reply_too_big()
+                return
+            await status_msg.edit_text(f"❌ No se pudo descargar el video desde Telegram: {tg_exc}")
+            return
+        except Exception as exc:
+            local_path.unlink(missing_ok=True)
+            await status_msg.edit_text(f"❌ Error descargando video de Telegram: {exc}")
+            return
+
+        try:
+            resolution = await asyncio.to_thread(
+                ensure_current_month_folder,
+                self.settings.drive_root_folder_id,
+                year_str,
+                month_str,
+                creds,
+                True,
+            )
+            month_folder_id = resolution.folder_id or ""
+            guidelines_text = (
+                await asyncio.to_thread(get_monthly_guidelines, month_folder_id, creds)
+                if month_folder_id
+                else "=== PAUTAS DEL MES ==="
+            )
+        except Exception as exc:
+            logger.warning("No se pudo resolver carpeta/Pautas al recibir video por Telegram: %s", exc)
+            month_folder_id = ""
+            guidelines_text = "=== PAUTAS DEL MES ==="
+
+        file_metadata: dict[str, Any] = {
+            "id": f"tg_pending_{proposal_id}",
+            "name": raw_name,
+            "mimeType": mime_type,
+            "size": local_path.stat().st_size if local_path.is_file() else (file_size or 0),
+            "pending_drive_upload": True,
+            "local_media_path": str(local_path),
+            "fixed_caption": fixed_caption,
+        }
+
+        occupied_slots = await asyncio.to_thread(
+            get_scheduled_times_from_state,
+            self.settings.state_file_path,
+        )
+        for existing in self.pending_proposals.values():
+            if existing.status in {"pending", "scheduled", "publishing"}:
+                occupied_slots.append(existing.proposal.scheduled_time)
+
+        try:
+            trends_brief = await asyncio.to_thread(
+                fetch_social_trends_brief,
+                now,
+                self.settings.gemini_api_key,
+                self.settings.gemini_model,
+                False,
+            )
+        except Exception:
+            trends_brief = ""
+
+        perf_memory = ""
+        try:
+            mem_data = await asyncio.to_thread(get_performance_memory, self.settings.state_file_path)
+            perf_memory = str(mem_data.get("winning_insights", "")).strip()
+        except Exception:
+            perf_memory = ""
+        dm_learning_ctx = await asyncio.to_thread(self._load_dm_learning_context_sync)
+        resources_ctx = await asyncio.to_thread(self._load_resources_context_sync)
+        technical_note = await asyncio.to_thread(
+            _inspect_video_technical_specs,
+            local_path,
+            file_metadata,
+        )
+
+        try:
+            proposal = await asyncio.to_thread(
+                generate_post_proposal,
+                guidelines_text,
+                file_metadata,
+                now,
+                self.settings.gemini_api_key,
+                self.settings.gemini_model,
+                occupied_slots,
+                local_path,
+                trends_brief,
+                perf_memory,
+                None,
+                dm_learning_ctx,
+                self.settings.website_url,
+                resources_ctx,
+                fixed_caption=fixed_caption,
+            )
+        except Exception as exc:
+            local_path.unlink(missing_ok=True)
+            logger.exception("Error analizando video enviado por Telegram '%s': %s", raw_name, exc)
+            await status_msg.edit_text(f"❌ No se pudo armar la pauta para <code>{html.escape(raw_name)}</code>: {exc}", parse_mode=ParseMode.HTML)
+            return
+
+        session = ProposalSession(
+            proposal_id=proposal_id,
+            month_folder_id=month_folder_id,
+            file_metadata=file_metadata,
+            guidelines_text=guidelines_text,
+            proposal=proposal,
+            technical_note=technical_note,
+            location_label="California",
+            initial_dm_message=proposal.dm_message,
+        )
+        self.pending_proposals[proposal_id] = session
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        note = (
+            "Caption conservado exactamente como lo enviaste."
+            if fixed_caption
+            else ""
+        )
+        await self._send_session_card(
+            session,
+            header="🎬 Nueva pauta armada desde video de Telegram",
+            ai_note=note,
+            reply_markup=self._build_session_keyboard(session),
+        )
 
     async def handle_admin_media_capture(
         self,
@@ -6276,6 +6569,289 @@ class NelHealthCoachBot:
             discarded_pending,
         )
 
+    async def _collect_republicar_candidates(
+        self,
+        *,
+        include_live_published: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Collect overdue guidelines and published posts deleted/missing on Instagram."""
+        now = self._get_reference_now()
+        year_str = now.strftime("%Y")
+        month_str = now.strftime("%m")
+        creds = self.settings.google_application_credentials
+        meta_token = await asyncio.to_thread(self._get_effective_meta_token)
+        state = await asyncio.to_thread(load_state, self.settings.state_file_path)
+        files_map: dict[str, Any] = state.get("files", {}) if isinstance(state.get("files"), dict) else {}
+        media_posts: dict[str, Any] = state.get("media_posts", {}) if isinstance(state.get("media_posts"), dict) else {}
+
+        media_id_by_file: dict[str, str] = {}
+        for mid, mrec in media_posts.items():
+            if isinstance(mrec, dict) and mrec.get("file_id"):
+                media_id_by_file[str(mrec["file_id"])] = str(mid)
+
+        recent_ig: list[dict[str, Any]] = []
+        ig_fetch_ok = False
+        try:
+            recent_ig = await fetch_recent_instagram_media(
+                ig_user_id=self.settings.ig_user_id,
+                access_token=meta_token,
+                limit=50,
+            )
+            ig_fetch_ok = True
+        except Exception as exc:
+            logger.debug("No se pudo consultar IG en /republicar: %s", exc)
+        recent_ig_ids = {str(m.get("id", "")).strip() for m in recent_ig if m.get("id")}
+
+        entries_by_header: dict[str, GuidelineEntry] = {}
+        parsed_entries: list[GuidelineEntry] = []
+        month_folder_id = ""
+        month_files: list[dict[str, Any]] = []
+        month_files_by_id: dict[str, dict[str, Any]] = {}
+        guidelines_text = ""
+        overdue_items: list[UnpublishedGuidelineItem] = []
+
+        try:
+            res = await asyncio.to_thread(
+                ensure_current_month_folder,
+                self.settings.drive_root_folder_id,
+                year_str,
+                month_str,
+                creds,
+                False,
+            )
+            if res.folder_id:
+                month_folder_id = res.folder_id
+                guidelines_text = await asyncio.to_thread(get_monthly_guidelines, month_folder_id, creds)
+                month_files = await asyncio.to_thread(list_month_media_files, month_folder_id, creds)
+                month_files_by_id = {str(f["id"]): f for f in month_files if f.get("id")}
+                parsed_entries = parse_guidelines_entries(guidelines_text, default_tz=now.tzinfo)
+                for entry in parsed_entries:
+                    entries_by_header[_normalize_match_text(_strip_published_marker(entry.header))] = entry
+                unpublished = await asyncio.to_thread(
+                    find_unpublished_guidelines,
+                    guidelines_text,
+                    month_files,
+                    self.settings.state_file_path,
+                    recent_ig,
+                    self._active_scheduler_file_ids(),
+                    now,
+                )
+                overdue_items = [
+                    it for it in unpublished if it.is_overdue and not it.has_active_job
+                ]
+        except Exception as exc:
+            logger.debug("No se pudo cargar carpeta/Pautas actual en /republicar: %s", exc)
+
+        candidates: list[dict[str, Any]] = []
+        seen_file_ids: set[str] = set()
+
+        # 1) Atrasadas del documento de Pautas
+        for it in overdue_items:
+            fid = str(it.drive_file["id"]) if it.drive_file else ""
+            fname = str(it.drive_file.get("name", it.entry.header)) if it.drive_file else "Sin archivo en Drive"
+            when = " ".join(p for p in (it.entry.fecha_raw, it.entry.horario_raw) if p) or "Sin fecha"
+            if fid:
+                seen_file_ids.add(fid)
+            candidates.append(
+                {
+                    "kind": "overdue",
+                    "badge": f"⏰ Atrasada ({when})",
+                    "file_id": fid,
+                    "name": fname,
+                    "doc_header": it.entry.header,
+                    "month_folder_id": month_folder_id,
+                    "item": it,
+                    "guidelines_text": guidelines_text,
+                }
+            )
+
+        # 2) Publicadas en state.json que fueron borradas o no aparecen en IG
+        published_entries: list[tuple[str, dict[str, Any]]] = []
+        for fid, meta in files_map.items():
+            if not isinstance(meta, dict):
+                continue
+            if str(meta.get("status", "")).upper() != "PUBLISHED":
+                continue
+            published_entries.append((str(fid), dict(meta)))
+
+        published_entries.sort(
+            key=lambda kv: str(kv[1].get("published_at") or kv[1].get("updated_at") or ""),
+            reverse=True,
+        )
+
+        def _resolve_doc_entry(fid_val: str, fname_val: str, stored_header: str) -> GuidelineEntry | None:
+            norm_h = _normalize_match_text(_strip_published_marker(stored_header))
+            if norm_h and norm_h in entries_by_header:
+                return entries_by_header[norm_h]
+            target_file = month_files_by_id.get(fid_val) or {"id": fid_val, "name": fname_val}
+            for cand_entry in parsed_entries:
+                if _match_entry_to_drive_file(cand_entry, [target_file], files_map) is not None:
+                    return cand_entry
+            return None
+
+        for fid, meta in published_entries:
+            if fid in seen_file_ids:
+                continue
+            live_file = month_files_by_id.get(fid)
+            fname = str(live_file.get("name") if live_file else meta.get("name") or fid)
+            doc_header = str(meta.get("doc_header") or "")
+            resolved_entry = _resolve_doc_entry(fid, fname, doc_header)
+            if resolved_entry is not None:
+                doc_header = _strip_published_marker(resolved_entry.header)
+            ig_media_id = str(meta.get("media_id") or media_id_by_file.get(fid, "")).strip()
+
+            is_live_on_ig: bool | None = None
+            if ig_media_id:
+                if ig_media_id in recent_ig_ids:
+                    is_live_on_ig = True
+                elif ig_fetch_ok:
+                    is_live_on_ig = await check_instagram_media_exists(ig_media_id, meta_token)
+            elif recent_ig and resolved_entry is not None:
+                is_live_on_ig = _entry_matches_ig_post(resolved_entry, recent_ig)
+            elif ig_fetch_ok:
+                is_live_on_ig = False
+
+            seen_file_ids.add(fid)
+            if is_live_on_ig is True and not include_live_published:
+                continue
+
+            badge = (
+                "✅ Activa en IG"
+                if is_live_on_ig is True
+                else "🗑️ Borrada / no encontrada en IG"
+            )
+            candidates.append(
+                {
+                    "kind": "published" if is_live_on_ig is True else "deleted",
+                    "badge": badge,
+                    "file_id": fid,
+                    "name": fname,
+                    "doc_header": doc_header,
+                    "month_folder_id": str(meta.get("month_folder_id") or month_folder_id),
+                }
+            )
+
+        # 3) Entradas marcadas [PUBLICADO] en el Doc Pautas cuyo archivo aún existe en Drive
+        #    (cubre casos ya reabiertos parcialmente o marcados manualmente fuera de state.json)
+        for entry in parsed_entries:
+            if not entry.is_marked_published:
+                continue
+            drive_file = _match_entry_to_drive_file(entry, month_files, files_map)
+            if drive_file is None:
+                continue
+            fid = str(drive_file["id"])
+            if fid in seen_file_ids:
+                continue
+            fname = str(drive_file.get("name") or entry.header)
+            meta = files_map.get(fid, {}) if isinstance(files_map.get(fid), dict) else {}
+            ig_media_id = str(meta.get("media_id") or media_id_by_file.get(fid, "")).strip()
+
+            is_live_on_ig: bool | None = None
+            if ig_media_id:
+                if ig_media_id in recent_ig_ids:
+                    is_live_on_ig = True
+                elif ig_fetch_ok:
+                    is_live_on_ig = await check_instagram_media_exists(ig_media_id, meta_token)
+            elif recent_ig:
+                is_live_on_ig = _entry_matches_ig_post(entry, recent_ig)
+            elif ig_fetch_ok:
+                is_live_on_ig = False
+
+            seen_file_ids.add(fid)
+            if is_live_on_ig is True and not include_live_published:
+                continue
+
+            badge = (
+                "✅ Activa en IG"
+                if is_live_on_ig is True
+                else "🗑️ Borrada / no encontrada en IG"
+            )
+            candidates.append(
+                {
+                    "kind": "published" if is_live_on_ig is True else "deleted",
+                    "badge": badge,
+                    "file_id": fid,
+                    "name": fname,
+                    "doc_header": _strip_published_marker(entry.header),
+                    "month_folder_id": month_folder_id,
+                }
+            )
+
+        return candidates
+
+    async def _render_republicar_list(
+        self,
+        reply_target: Any,
+        *,
+        show_all_published: bool = False,
+    ) -> None:
+        candidates = await self._collect_republicar_candidates(
+            include_live_published=show_all_published,
+        )
+        if not candidates:
+            kb = (
+                None
+                if show_all_published
+                else InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📦 Ver también ya publicadas en IG", callback_data="reopen_show_all:1")]]
+                )
+            )
+            await reply_target.reply_text(
+                "ℹ️ No hay publicaciones atrasadas ni borradas de Instagram pendientes por republicar.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+            return
+
+        self.cached_reopen_candidates = {}
+        title = (
+            "🔄 <b>Republicar / Reprogramar (incluye publicadas en IG)</b>"
+            if show_all_published
+            else "🔄 <b>Republicar / Reprogramar (atrasadas y borradas en IG)</b>"
+        )
+        lines = [
+            title,
+            "Toca el nombre del archivo para verlo en Google Drive, o elige el botón para editar/reabrir:\n",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx, cand in enumerate(candidates[:12]):
+            key = f"r{idx}"
+            fid = str(cand.get("file_id") or "")
+            fname = str(cand.get("name") or fid)
+            doc_header = str(cand.get("doc_header") or "")
+            label = doc_header or fname
+            badge = str(cand.get("badge") or "")
+            self.cached_reopen_candidates[key] = cand
+
+            file_link = _drive_file_link_html(fid, fname)
+            lines.append(f"• <b>{html.escape(label)}</b> [{html.escape(badge)}]\n  📁 {file_link}")
+            btn_prefix = "⏰ Reprogramar:" if cand.get("kind") == "overdue" else "🔄 Reabrir:"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{btn_prefix} {label[:44]}",
+                        callback_data=f"reopen_pub:{key}",
+                    )
+                ]
+            )
+
+        if not show_all_published:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "📦 Ver también ya publicadas en IG",
+                        callback_data="reopen_show_all:1",
+                    )
+                ]
+            )
+
+        await reply_target.reply_text(
+            "\n".join(lines),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows),
+            disable_web_page_preview=True,
+        )
+
     async def cmd_republicar(
         self,
         update: Update,
@@ -6283,59 +6859,7 @@ class NelHealthCoachBot:
     ) -> None:
         if not self._is_authorized_admin(update):
             return
-
-        state = await asyncio.to_thread(load_state, self.settings.state_file_path)
-        files_map = state.get("files", {})
-        published_items: list[tuple[str, dict[str, Any]]] = []
-        for fid, meta in files_map.items():
-            if not isinstance(meta, dict):
-                continue
-            if str(meta.get("status", "")).upper() != "PUBLISHED":
-                continue
-            published_items.append((str(fid), dict(meta)))
-
-        published_items.sort(
-            key=lambda kv: str(kv[1].get("published_at") or kv[1].get("updated_at") or ""),
-            reverse=True,
-        )
-        if not published_items:
-            await update.effective_message.reply_text(
-                "ℹ️ No hay publicaciones marcadas como <code>PUBLISHED</code> para reabrir.",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-
-        self.cached_reopen_candidates = {}
-        lines = [
-            "🔄 <b>Reabrir publicación para republicar</b>",
-            "Selecciona la publicación cuyo video cambiaste o quieres volver a programar con Meta Ads:\n",
-        ]
-        rows: list[list[InlineKeyboardButton]] = []
-        for idx, (fid, meta) in enumerate(published_items[:10]):
-            key = f"r{idx}"
-            label = str(meta.get("doc_header") or meta.get("name") or fid)
-            fname = str(meta.get("name") or fid)
-            self.cached_reopen_candidates[key] = {
-                "file_id": fid,
-                "name": fname,
-                "doc_header": str(meta.get("doc_header") or ""),
-                "month_folder_id": str(meta.get("month_folder_id") or ""),
-            }
-            lines.append(f"• <b>{html.escape(label)}</b> — <code>{html.escape(fname)}</code>")
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"🔄 Reabrir: {label[:48]}",
-                        callback_data=f"reopen_pub:{key}",
-                    )
-                ]
-            )
-
-        await update.effective_message.reply_text(
-            "\n".join(lines),
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(rows),
-        )
+        await self._render_republicar_list(update.effective_message, show_all_published=False)
 
     async def _handle_republish_callback(
         self,
@@ -6347,6 +6871,39 @@ class NelHealthCoachBot:
         if not item:
             await query.edit_message_text(
                 "⚠️ La lista expiró. Ejecuta /republicar de nuevo.",
+                reply_markup=None,
+            )
+            return
+
+        if item.get("kind") == "overdue":
+            overdue_obj = item.get("item")
+            month_folder_id = str(item.get("month_folder_id") or "")
+            guidelines_text = str(item.get("guidelines_text") or "")
+            if isinstance(overdue_obj, UnpublishedGuidelineItem) and overdue_obj.drive_file is not None:
+                session = self._build_session_from_guideline(
+                    item=overdue_obj,
+                    month_folder_id=month_folder_id,
+                    guidelines_text=guidelines_text,
+                )
+                self.pending_proposals[session.proposal_id] = session
+                chat_id = (
+                    update.effective_chat.id
+                    if update.effective_chat
+                    else self.settings.telegram_admin_chat_id
+                )
+                self.awaiting_dm_edit_by_chat.pop(chat_id, None)
+                self.awaiting_feedback_proposal_id = session.proposal_id
+                self.awaiting_feedback_by_chat[chat_id] = session.proposal_id
+                await self._send_session_card(
+                    session,
+                    header=f"⏰ Pauta atrasada lista para reprogramar ({overdue_obj.entry.header})",
+                    ai_note="Escribe la nueva fecha/hora o cambios, o pulsa Aprobar si quieres publicarla ya.",
+                    reply_markup=self._build_session_keyboard(session),
+                )
+                return
+            await query.edit_message_text(
+                f"⚠️ <b>{html.escape(str(item.get('doc_header') or 'Pauta'))}</b> está atrasada pero no tiene archivo vinculado en <code>Publicaciones</code> de Drive.",
+                parse_mode=ParseMode.HTML,
                 reply_markup=None,
             )
             return
@@ -6366,7 +6923,7 @@ class NelHealthCoachBot:
                 self.settings.google_application_credentials,
                 False,
             )
-            month_folder_id = res.folder_id
+            month_folder_id = res.folder_id or ""
 
         if doc_header:
             await asyncio.to_thread(
@@ -6374,22 +6931,57 @@ class NelHealthCoachBot:
                 doc_header,
                 self.settings.state_file_path,
             )
-            if month_folder_id:
-                try:
+        if month_folder_id:
+            try:
+                unmark_res = (
                     await asyncio.to_thread(
                         unmark_entry_published_in_monthly_doc,
                         month_folder_id,
                         doc_header,
                         self.settings.google_application_credentials,
                     )
+                    if doc_header
+                    else "not_found"
+                )
+                if unmark_res == "not_found":
+                    # Header in state.json may be stale if Pautas header was renamed; match by Drive file.
+                    g_text = await asyncio.to_thread(
+                        get_monthly_guidelines,
+                        month_folder_id,
+                        self.settings.google_application_credentials,
+                    )
+                    m_files = await asyncio.to_thread(
+                        list_month_media_files,
+                        month_folder_id,
+                        self.settings.google_application_credentials,
+                    )
+                    st_now = await asyncio.to_thread(load_state, self.settings.state_file_path)
+                    rec_now = st_now.get("files", {}) if isinstance(st_now.get("files"), dict) else {}
+                    target_f = next((f for f in m_files if str(f.get("id")) == fid), {"id": fid, "name": fname})
+                    for cand_e in parse_guidelines_entries(g_text):
+                        if _match_entry_to_drive_file(cand_e, [target_f], rec_now) is not None:
+                            doc_header = _strip_published_marker(cand_e.header)
+                            await asyncio.to_thread(
+                                unmark_guideline_header_published,
+                                doc_header,
+                                self.settings.state_file_path,
+                            )
+                            await asyncio.to_thread(
+                                unmark_entry_published_in_monthly_doc,
+                                month_folder_id,
+                                doc_header,
+                                self.settings.google_application_credentials,
+                            )
+                            break
+                if doc_header:
                     await asyncio.to_thread(
                         unmark_guideline_snapshot_published,
                         month_folder_id,
                         doc_header,
                         self.settings.state_file_path,
                     )
-                except Exception as exc:
-                    logger.warning("No se pudo limpiar [PUBLICADO] del Doc para '%s': %s", doc_header, exc)
+            except Exception as exc:
+                logger.warning("No se pudo limpiar [PUBLICADO] del Doc para '%s': %s", doc_header, exc)
 
         await asyncio.to_thread(
             clear_drive_file_published,
@@ -6410,11 +7002,13 @@ class NelHealthCoachBot:
             self.settings.state_file_path,
         )
         await query.edit_message_text(
-            f"✅ <b>Reabierta por {html.escape(actor)}:</b> <code>{html.escape(doc_header or fname)}</code>\n\n"
-            "• Si ya reemplazaste el video en Google Drive, usa <b>/pautas</b> para editar la fecha/Meta Ads y programarla.\n"
-            "• Si subiste un archivo nuevo con otro nombre, usa <b>/check</b> o <b>/pautas</b> para vincularlo.",
+            f"✅ <b>Reabierta por {html.escape(actor)}:</b> {html.escape(doc_header or fname)} ({_drive_file_link_html(fid, fname)})\n\n"
+            "• Ya quedó sin <code>[PUBLICADO]</code>; pulsa el botón de abajo para abrir <b>/pautas</b>, cambiar fecha/Meta Ads y programarla.",
             parse_mode=ParseMode.HTML,
-            reply_markup=None,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("📋 Abrir /pautas ahora", callback_data="pauta_list:open")]]
+            ),
+            disable_web_page_preview=True,
         )
         logger.info("Publicación '%s' (%s) reabierta para republicar por %s.", doc_header or fname, fid, actor)
 
@@ -6493,6 +7087,12 @@ def register_handlers(application: Application, bot_controller: NelHealthCoachBo
     application.add_handler(CommandHandler(["resumen", "pendientes_hoy"], bot_controller.cmd_resumen))
     application.add_handler(CommandHandler("status", bot_controller.cmd_status))
     application.add_handler(CallbackQueryHandler(bot_controller.handle_callback))
+    application.add_handler(
+        MessageHandler(
+            (filters.VIDEO | filters.Document.VIDEO) & ~filters.COMMAND,
+            bot_controller.handle_admin_video_submission,
+        )
+    )
     application.add_handler(
         MessageHandler(
             (filters.PHOTO | filters.Document.IMAGE) & ~filters.COMMAND,

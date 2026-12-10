@@ -713,6 +713,61 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(hdr_car, "Pro Tip 2: (CARRUSEL) Electrolitos v1.2")
             self.assertEqual(fname_car, "05. (CARRUSEL) Electrolitos v1.2")
 
+    def test_three_folder_structure_ignores_videos_crudos_and_reads_publicaciones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sa_path = _write_sa_json(Path(tmpdir))
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                # list_month_media_files(month_1)
+                {
+                    "files": [
+                        {"id": "doc_p", "name": "Pautas", "mimeType": drive_service.GOOGLE_DOC_MIME_TYPE},
+                        {"id": "stats_d", "name": "Estadísticas", "mimeType": drive_service.GOOGLE_FOLDER_MIME_TYPE},
+                        {"id": "raw_d", "name": "Videos crudos", "mimeType": drive_service.GOOGLE_FOLDER_MIME_TYPE},
+                        {"id": "pub_d", "name": "Publicaciones", "mimeType": drive_service.GOOGLE_FOLDER_MIME_TYPE},
+                        {"id": "stray_raw", "name": "crudo_en_raiz.mp4", "mimeType": "video/mp4"},
+                    ]
+                },
+                # _list_folder_children_media(pub_d)
+                {
+                    "files": [
+                        {"id": "final_1", "name": "FITONCIDAS.mp4", "mimeType": "video/mp4"},
+                    ]
+                },
+            ]
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive):
+                files = drive_service.list_month_media_files("month_1", credentials_path=sa_path)
+            self.assertEqual([f["id"] for f in files], ["final_1"])
+
+    def test_ensure_month_structure_and_upload_file_to_drive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa_path = _write_sa_json(tmp)
+            vid_path = tmp / "test.mp4"
+            vid_path.write_bytes(b"fake-mp4-bytes")
+
+            mock_drive = MagicMock()
+            mock_drive.files().list().execute.side_effect = [
+                {"files": [{"id": "stats_1", "name": "Estadísticas"}]},
+                {"files": []},  # Videos crudos missing -> create
+                {"files": [{"id": "pub_1", "name": "Publicaciones"}]},
+            ]
+            mock_drive.files().create().execute.side_effect = [
+                {"id": "raw_1", "name": "Videos crudos"},
+                {"id": "up_1", "name": "01. test.mp4", "mimeType": "video/mp4", "size": "14"},
+            ]
+            with patch.object(drive_service, "_get_drive_client", return_value=mock_drive):
+                dirs = drive_service.ensure_month_structure("month_1", credentials_path=sa_path)
+                uploaded = drive_service.upload_file_to_drive(
+                    vid_path,
+                    dirs["publicaciones"],
+                    "01. test.mp4",
+                    credentials_path=sa_path,
+                )
+            self.assertEqual(dirs, {"estadisticas": "stats_1", "videos_crudos": "raw_1", "publicaciones": "pub_1"})
+            self.assertEqual(uploaded["id"], "up_1")
+            self.assertEqual(uploaded["name"], "01. test.mp4")
+
 
 if __name__ == "__main__":
     unittest.main()

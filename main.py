@@ -20,6 +20,7 @@ from config import ConfigurationError, Settings, load_settings
 from drive_service import (
     create_monthly_guidelines_doc,
     ensure_current_month_folder,
+    ensure_month_structure,
     ensure_statistics_folder,
     find_previous_month_guidelines_text,
     get_monthly_doc_metadata,
@@ -167,6 +168,16 @@ async def run_monthly_drive_review(
                 f"No se pudo crear automáticamente el documento 'Pautas' en {year_str}/{month_str}: {exc}"
             )
 
+        month_dirs: dict[str, str] = {}
+        try:
+            month_dirs = await asyncio.to_thread(
+                ensure_month_structure,
+                month_folder_id,
+                settings.google_application_credentials,
+            )
+        except Exception as struct_exc:
+            logger.debug("No se pudo verificar estructura de subcarpetas en %s/%s: %s", year_str, month_str, struct_exc)
+
         rollover_summary = ""
         if resolution.created or created_doc_id:
             try:
@@ -178,6 +189,7 @@ async def run_monthly_drive_review(
                     month_str=month_str,
                     state_path=settings.state_file_path,
                     credentials_path=settings.google_application_credentials,
+                    target_publications_folder_id=month_dirs.get("publicaciones"),
                 )
                 if rollover.moved_names:
                     preview = ", ".join(html.escape(n) for n in rollover.moved_names[:10])
@@ -198,24 +210,28 @@ async def run_monthly_drive_review(
                     rollover_exc,
                 )
 
+            pub_folder_id = month_dirs.get("publicaciones") or month_folder_id
             drive_url = f"https://drive.google.com/drive/folders/{month_folder_id}"
+            pub_url = f"https://drive.google.com/drive/folders/{pub_folder_id}"
             await bot_controller.notify_info(
                 f"👋 <b>¡Hola! Ha iniciado otro mes (<code>{year_str}/{month_str}</code>)</b> "
-                "y ya he creado la carpeta correspondiente junto con el documento <b>Pautas</b> "
-                "(tomando el mes anterior como referencia de formato y marca)."
+                "y ya he creado la carpeta correspondiente junto con sus subcarpetas "
+                "(<code>Estadísticas</code>, <code>Videos crudos</code> y <code>Publicaciones</code>) "
+                "y el documento <b>Pautas</b> en la raíz del mes."
                 f"{rollover_summary}\n\n"
-                "📤 Sube los archivos multimedia que tengas a dicha carpeta para analizarlos y hacer sus propuestas de pautas.\n\n"
-                f"🔗 <a href=\"{drive_url}\">Abrir carpeta {year_str}/{month_str} en Google Drive</a>"
+                "📤 Sube los archivos finales a <b>Publicaciones</b> (o envía videos ≤20 MB por aquí) para analizarlos y armar sus pautas.\n\n"
+                f"📁 <a href=\"{pub_url}\">Abrir Publicaciones</a> | 🔗 <a href=\"{drive_url}\">Abrir carpeta {year_str}/{month_str}</a>"
             )
 
-        try:
-            await asyncio.to_thread(
-                ensure_statistics_folder,
-                month_folder_id,
-                settings.google_application_credentials,
-            )
-        except Exception as stats_exc:
-            logger.debug("No se pudo verificar subcarpeta de Estadísticas en %s/%s: %s", year_str, month_str, stats_exc)
+        if not month_dirs:
+            try:
+                await asyncio.to_thread(
+                    ensure_statistics_folder,
+                    month_folder_id,
+                    settings.google_application_credentials,
+                )
+            except Exception as stats_exc:
+                logger.debug("No se pudo verificar subcarpeta de Estadísticas en %s/%s: %s", year_str, month_str, stats_exc)
 
         guidelines_text: str | None = None
         try:

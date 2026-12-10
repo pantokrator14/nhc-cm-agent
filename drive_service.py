@@ -32,7 +32,7 @@ from google.oauth2 import credentials as oauth2_credentials
 from google.oauth2 import service_account
 from googleapiclient.discovery import Resource, build
 from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaInMemoryUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaFileUpload, MediaInMemoryUpload, MediaIoBaseDownload
 
 from config import DEFAULT_CREDENTIALS_REL, DEFAULT_STATE_PATH, resolve_project_path, resolve_timezone
 
@@ -60,6 +60,18 @@ SUPPORTED_MIME_TYPES = {
 SUPPORTED_EXTENSIONS = {".mp4", ".jpg", ".jpeg", ".png"}
 GOOGLE_FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 GOOGLE_DOC_MIME_TYPE = "application/vnd.google-apps.document"
+PUBLICATIONS_FOLDER_NAME = "Publicaciones"
+RAW_VIDEOS_FOLDER_NAME = "Videos crudos"
+STATISTICS_FOLDER_NAME = "Estadísticas"
+_PUBLICATIONS_FOLDER_NAMES = {"publicaciones", "publicaciones finales"}
+_IGNORED_MONTH_SUBFOLDERS = {
+    "estadistica",
+    "estadisticas",
+    "videos crudos",
+    "video crudo",
+    "publicaciones",
+    "publicaciones finales",
+}
 FINAL_SKIP_STATUSES = {
     "APPROVED",
     "PUBLISHED",
@@ -1351,6 +1363,17 @@ def ensure_current_month_folder(
             month_folder_id = _create_subfolder(service, year_folder_id, normalized_month)
             created_any = True
 
+        if create_if_missing:
+            try:
+                ensure_month_structure(month_folder_id, credentials_path=creds_path)
+            except Exception as struct_exc:
+                logger.debug(
+                    "No se pudo completar subcarpetas mensuales en %s/%s: %s",
+                    normalized_year,
+                    normalized_month,
+                    struct_exc,
+                )
+
         logger.debug(
             "Carpeta mensual resuelta: %s/%s -> %s (created=%s)",
             normalized_year,
@@ -1529,14 +1552,82 @@ def is_carousel_folder_name(name: str) -> bool:
     return bool(_CAROUSEL_FOLDER_RE.match(name.strip()))
 
 
+def _is_publications_folder_name(name: str) -> bool:
+    return _normalize_match_text(name) in _PUBLICATIONS_FOLDER_NAMES
+
+
+def ensure_month_structure(
+    month_folder_id: str,
+    credentials_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Ensure `Estadísticas`, `Videos crudos`, and `Publicaciones` exist inside `YYYY/MM`."""
+    service = _get_drive_client(credentials_path)
+    stats_id, _ = _find_or_create_subfolder_ci(
+        service,
+        month_folder_id,
+        {"estadistica", "estadisticas"},
+        STATISTICS_FOLDER_NAME,
+    )
+    raw_id, _ = _find_or_create_subfolder_ci(
+        service,
+        month_folder_id,
+        {"videos crudos", "video crudo"},
+        RAW_VIDEOS_FOLDER_NAME,
+    )
+    pub_id, _ = _find_or_create_subfolder_ci(
+        service,
+        month_folder_id,
+        _PUBLICATIONS_FOLDER_NAMES,
+        PUBLICATIONS_FOLDER_NAME,
+    )
+    return {
+        "estadisticas": stats_id,
+        "videos_crudos": raw_id,
+        "publicaciones": pub_id,
+    }
+
+
+def resolve_month_publications_folder_id(
+    month_folder_id: str,
+    credentials_path: Path | str | None = None,
+    *,
+    create_if_missing: bool = False,
+) -> str:
+    """Return `Publicaciones` subfolder ID inside `month_folder_id`, or `month_folder_id` if legacy."""
+    service = _get_drive_client(credentials_path)
+    if create_if_missing:
+        dirs = ensure_month_structure(month_folder_id, credentials_path=credentials_path)
+        return dirs["publicaciones"]
+
+    children = _list_folder_children_media(service, month_folder_id)
+    for item in children:
+        if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE and _is_publications_folder_name(
+            str(item.get("name", ""))
+        ):
+            return str(item["id"])
+    return month_folder_id
+
+
 def list_month_media_files(
     month_folder_id: str,
     credentials_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
-    """List single MP4/JPG/PNG files AND `(CARRUSEL)` subfolders (2-10 slides) inside `month_folder_id`."""
+    """List single MP4/JPG/PNG files AND `(CARRUSEL)` subfolders (2-10 slides) inside `Publicaciones/` (or `month_folder_id` fallback)."""
     try:
         service = _get_drive_client(credentials_path)
         all_files = _list_folder_children_media(service, month_folder_id)
+
+        pub_folder = next(
+            (
+                item
+                for item in all_files
+                if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE
+                and _is_publications_folder_name(str(item.get("name", "")))
+            ),
+            None,
+        )
+        if pub_folder is not None:
+            all_files = _list_folder_children_media(service, str(pub_folder["id"]))
 
         results: list[dict[str, Any]] = []
         for item in all_files:
@@ -1547,7 +1638,7 @@ def list_month_media_files(
             if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE:
                 folder_name = str(item.get("name", ""))
                 folder_name_norm = _normalize_match_text(folder_name)
-                if folder_name_norm in {"estadistica", "estadisticas"}:
+                if folder_name_norm in _IGNORED_MONTH_SUBFOLDERS:
                     continue
                 if not is_carousel_folder_name(folder_name):
                     continue
@@ -1831,8 +1922,9 @@ def move_unpublished_media_from_previous_month(
     state_path: Path | str | None = None,
     credentials_path: Path | str | None = None,
     lookback_months: int = 12,
+    target_publications_folder_id: str | None = None,
 ) -> RolloverResult:
-    """Move unpublished media files and `(CARRUSEL)` folders from the previous month to `new_month_folder_id`."""
+    """Move unpublished media files and `(CARRUSEL)` folders from the previous month to `new_month_folder_id` (or its `Publicaciones/` folder)."""
     period_key = f"{year_str.strip()}/{month_str.strip().zfill(2)}"
     state = load_state(state_path)
     if period_key in state.get("rollover_months", {}):
@@ -1872,6 +1964,20 @@ def move_unpublished_media_from_previous_month(
         )
 
     children = _list_folder_children_media(service, prev_month_folder_id)
+    source_parent_id = prev_month_folder_id
+    prev_pub_folder = next(
+        (
+            item
+            for item in children
+            if item.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE
+            and _is_publications_folder_name(str(item.get("name", "")))
+        ),
+        None,
+    )
+    if prev_pub_folder is not None:
+        source_parent_id = str(prev_pub_folder["id"])
+        children = _list_folder_children_media(service, source_parent_id)
+    destination_parent_id = target_publications_folder_id or new_month_folder_id
     recorded_files: dict[str, Any] = state.get("files", {})
     published_file_ids: set[str] = {
         str(rec.get("file_id", "")).strip()
@@ -1930,8 +2036,8 @@ def move_unpublished_media_from_previous_month(
         _execute_with_retry(
             service.files().update(
                 fileId=fid,
-                addParents=new_month_folder_id,
-                removeParents=prev_month_folder_id,
+                addParents=destination_parent_id,
+                removeParents=source_parent_id,
                 fields="id, parents",
                 supportsAllDrives=True,
             ),
@@ -2204,6 +2310,18 @@ def compute_next_numbering_and_filename(
         page_token = response.get("nextPageToken")
         if not page_token:
             break
+
+    pub_folder = next(
+        (
+            f
+            for f in all_files
+            if f.get("mimeType") == GOOGLE_FOLDER_MIME_TYPE
+            and _is_publications_folder_name(str(f.get("name", "")))
+        ),
+        None,
+    )
+    if pub_folder is not None:
+        all_files = _list_folder_children_media(service, str(pub_folder["id"]))
 
     max_drive_num = 0
     for f in all_files:
@@ -2537,6 +2655,52 @@ def append_entry_to_monthly_doc(
         raise DriveServiceError(
             f"Error al anexar pauta en Google Doc {doc_id}: {drive_exc}"
         ) from drive_exc
+
+
+def upload_file_to_drive(
+    local_path: Path | str,
+    parent_folder_id: str,
+    filename: str,
+    mime_type: str = "video/mp4",
+    credentials_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Upload a local media file into `parent_folder_id` on Google Drive and return its metadata."""
+    file_path = Path(local_path)
+    if not file_path.is_file():
+        raise DriveServiceError(f"Archivo local no encontrado para subir a Drive: {file_path}")
+
+    try:
+        service = _get_drive_client(credentials_path)
+        media = MediaFileUpload(str(file_path), mimetype=mime_type, resumable=True)
+        created = _execute_with_retry(
+            service.files().create(
+                body={"name": filename, "parents": [parent_folder_id]},
+                media_body=media,
+                fields="id, name, mimeType, size",
+                supportsAllDrives=True,
+            ),
+            f"upload_file_to_drive({filename})",
+        )
+        logger.info(
+            "Archivo subido a Google Drive: '%s' (id=%s, parent=%s).",
+            created.get("name", filename),
+            created.get("id"),
+            parent_folder_id,
+        )
+        return dict(created)
+    except HttpError as exc:
+        if _is_storage_quota_error(exc):
+            sa_email = ""
+            try:
+                sa_email = _get_service_account_email(_resolve_credentials_path(credentials_path))
+            except Exception:
+                pass
+            raise DriveStorageQuotaError(
+                _format_storage_quota_message(filename, parent_folder_id, sa_email)
+            ) from exc
+        raise DriveServiceError(
+            f"Error subiendo '{filename}' a Google Drive (carpeta {parent_folder_id}): {exc}"
+        ) from exc
 
 
 def rename_drive_file(

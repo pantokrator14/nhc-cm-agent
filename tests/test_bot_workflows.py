@@ -2219,5 +2219,265 @@ class TestDailySummaryAndResumenCommand(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@ana_salud", mock_tg_bot.send_message.call_args_list[-1].kwargs["text"])
 
 
+class TestTelegramVideoSubmissionAndSmartRepublicar(unittest.IsolatedAsyncioTestCase):
+    async def test_fixed_caption_kept_exact_and_no_keyword_invented(self) -> None:
+        from gemini_agent import PostProposal, _normalize_proposal
+
+        now = datetime(2026, 12, 9, 20, 0, tzinfo=timezone.utc)
+        exact_cap = "Salir a caminar cada mañana cambia tu energía."
+        raw = PostProposal(
+            content_summary="Video caminando",
+            has_presenter_on_camera=True,
+            post_category="MAIN",
+            short_title="Caminar",
+            hook_title="Camina en la mañana",
+            caption="Texto inventado por Gemini",
+            hashtags="#Salud #Caminar #Energia #Bienestar #NelHealthCoach",
+            trend_alignment="Trend",
+            media_type="REELS",
+            scheduled_time=(now + timedelta(days=2)).isoformat(),
+            schedule_reasoning="Razón",
+            promote_in_ads=False,
+            ads_daily_budget_usd=0.0,
+            ads_duration_days=0,
+            ads_recommendation="Orgánico.",
+            has_keyword_cta=True,
+            keyword="ENERGIA",
+            target_link="https://nelhealthcoach.com",
+            dm_message="DM inventado",
+            public_reply_text="Reply inventado",
+            publish_to_tiktok=True,
+            tiktok_caption="",
+        )
+        norm = _normalize_proposal(
+            raw,
+            {"id": "tg_pending_1", "name": "caminar.mp4", "mimeType": "video/mp4"},
+            now,
+            fixed_caption=exact_cap,
+        )
+        self.assertEqual(norm.caption, exact_cap)
+        self.assertNotIn("Recuerda, tu comida, tu mejor medicina.", norm.caption)
+        self.assertFalse(norm.has_keyword_cta)
+        self.assertEqual(norm.keyword, "")
+        self.assertEqual(norm.dm_message, "")
+        self.assertEqual(norm.public_reply_text, "")
+
+        # When fixed_caption explicitly references a keyword CTA, keep it
+        cap_with_kw = "Camina hoy. Comenta ENERGIA y te escribo."
+        norm_kw = _normalize_proposal(
+            raw,
+            {"id": "tg_pending_2", "name": "caminar.mp4", "mimeType": "video/mp4"},
+            now,
+            fixed_caption=cap_with_kw,
+        )
+        self.assertEqual(norm_kw.caption, cap_with_kw)
+        self.assertTrue(norm_kw.has_keyword_cta)
+        self.assertEqual(norm_kw.keyword, "ENERGIA")
+
+    async def test_telegram_video_submission_and_approval_uploads_to_publicaciones(self) -> None:
+        from drive_service import MonthFolderResolution, load_state
+        from gemini_agent import PostProposal
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            now = bot_ctrl._get_reference_now()
+            future_dt = (now + timedelta(days=2)).replace(microsecond=0)
+
+            # 1) >20 MB rejected cleanly with Drive link
+            big_status = MagicMock()
+            big_msg = MagicMock()
+            big_msg.video = SimpleNamespace(
+                file_id="v_big",
+                file_name="pesado.mp4",
+                mime_type="video/mp4",
+                file_size=25 * 1024 * 1024,
+            )
+            big_msg.document = None
+            big_msg.caption = "Mi caption"
+            big_msg.reply_text = AsyncMock(return_value=big_status)
+            upd_big = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                effective_message=big_msg,
+            )
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m12", False)), patch(
+                "telegram_bot.resolve_month_publications_folder_id", return_value="pub_12"
+            ):
+                await bot_ctrl.handle_admin_video_submission(upd_big, SimpleNamespace(bot=MagicMock()))
+            self.assertIn("20 MB", big_msg.reply_text.call_args.args[0])
+            self.assertIn("https://drive.google.com/drive/folders/pub_12", big_msg.reply_text.call_args.args[0])
+
+            # 2) <=20 MB accepted, fixed caption preserved, and approved -> uploaded to Publicaciones
+            small_status = MagicMock()
+            small_status.delete = AsyncMock()
+            small_msg = MagicMock()
+            small_msg.video = SimpleNamespace(
+                file_id="v_small",
+                file_name="ayuno_corto.mp4",
+                mime_type="video/mp4",
+                file_size=5 * 1024 * 1024,
+            )
+            small_msg.document = None
+            small_msg.caption = "Ayunar con calma es salud."
+            small_msg.reply_text = AsyncMock(return_value=small_status)
+            upd_small = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                effective_message=small_msg,
+            )
+
+            async def _fake_download(custom_path: str) -> None:
+                Path(custom_path).write_bytes(b"mp4-content")
+
+            tg_file_mock = MagicMock()
+            tg_file_mock.download_to_drive = AsyncMock(side_effect=_fake_download)
+            bot_ctx = SimpleNamespace(bot=MagicMock(get_file=AsyncMock(return_value=tg_file_mock)))
+
+            fixed_prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Ayuno",
+                hook_title="Ayuno con calma",
+                caption="Ayunar con calma es salud.",
+                hashtags="#Ayuno #Salud #Energia #Metabolismo #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=future_dt.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Ayunar con calma es salud.",
+            )
+
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m12", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS DEL MES ==="
+            ), patch("telegram_bot.fetch_social_trends_brief", return_value=""), patch(
+                "telegram_bot._inspect_video_technical_specs", return_value=""
+            ), patch("telegram_bot.generate_post_proposal", return_value=fixed_prop) as gen_mock:
+                await bot_ctrl.handle_admin_video_submission(upd_small, bot_ctx)
+
+            self.assertEqual(gen_mock.call_args.kwargs["fixed_caption"], "Ayunar con calma es salud.")
+            self.assertEqual(len(bot_ctrl.pending_proposals), 1)
+            pid = next(iter(bot_ctrl.pending_proposals))
+            sess = bot_ctrl.pending_proposals[pid]
+            self.assertTrue(sess.file_metadata.get("pending_drive_upload"))
+
+            query_app = MagicMock()
+            query_app.data = f"approve:{pid}"
+            query_app.answer = AsyncMock()
+            query_app.edit_message_text = AsyncMock()
+            query_app.message = MagicMock()
+            query_app.message.reply_text = AsyncMock()
+            upd_app = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                callback_query=query_app,
+            )
+            with patch("telegram_bot.get_monthly_doc_metadata", return_value={"id": "doc_12"}), patch(
+                "telegram_bot.get_guidelines_text", return_value="=== PAUTAS DEL MES ==="
+            ), patch(
+                "telegram_bot.compute_next_numbering_and_filename",
+                return_value=("1. ayuno_corto", "01. ayuno_corto.mp4"),
+            ), patch("telegram_bot.resolve_month_publications_folder_id", return_value="pub_12"), patch(
+                "telegram_bot.upload_file_to_drive",
+                return_value={"id": "drive_up_99", "name": "01. ayuno_corto.mp4", "mimeType": "video/mp4"},
+            ) as up_mock, patch("telegram_bot.append_entry_to_monthly_doc", return_value="docs_api"):
+                await bot_ctrl.handle_callback(upd_app, SimpleNamespace())
+
+            up_mock.assert_called_once()
+            self.assertEqual(sess.file_metadata["id"], "drive_up_99")
+            self.assertNotIn("pending_drive_upload", sess.file_metadata)
+            st = load_state(bot_ctrl.settings.state_file_path)
+            self.assertIn("drive_up_99", st["files"])
+            self.assertEqual(st["files"]["drive_up_99"]["status"], "APPROVED")
+
+    async def test_cmd_republicar_filters_live_ig_shows_overdue_and_deleted_with_drive_links(self) -> None:
+        from drive_service import MonthFolderResolution, mark_file_state
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            now = bot_ctrl._get_reference_now()
+            overdue_dt = (now - timedelta(hours=5)).replace(microsecond=0)
+
+            # Live post on IG (should be hidden by default!)
+            mark_file_state(
+                "fid_live",
+                "PUBLISHED",
+                {
+                    "name": "06. NEUROTOXICO pitillo.mp4",
+                    "doc_header": "5. NEUROTOXICO pitillo",
+                    "month_folder_id": "m12",
+                    "media_id": "ig_live_1",
+                    "published_at": "2026-12-05T10:00:00+00:00",
+                },
+                bot_ctrl.settings.state_file_path,
+            )
+            # Deleted post from IG (should be shown!)
+            mark_file_state(
+                "fid_deleted",
+                "PUBLISHED",
+                {
+                    "name": "CAMINAR Y QUEMAR GRASA reel.mp4",
+                    "doc_header": "2. CAMINAR Y QUEMAR GRASA reel",
+                    "month_folder_id": "m12",
+                    "media_id": "ig_deleted_99",
+                    "published_at": "2026-12-04T10:00:00+00:00",
+                },
+                bot_ctrl.settings.state_file_path,
+            )
+
+            pautas_txt = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "4. FITONCIDAS\n"
+                f"Fecha: {overdue_dt.strftime('%d/%m/%Y')}\n"
+                f"Horario: {overdue_dt.strftime('%H:%M')} hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Árboles\n"
+                "Caption:\nTexto.\n"
+                "Hashtags: #Salud #Habitos #Energia #Metabolismo #NelHealthCoach\n"
+            )
+            month_files = [
+                {"id": "fid_fit", "name": "05. FITONCIDAS.mp4", "mimeType": "video/mp4"},
+            ]
+            recent_ig = [{"id": "ig_live_1", "caption": "Neurotóxico"}]
+
+            msg = MagicMock()
+            msg.reply_text = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                effective_message=msg,
+            )
+
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m12", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value=pautas_txt
+            ), patch("telegram_bot.list_month_media_files", return_value=month_files), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=recent_ig)
+            ), patch("telegram_bot.check_instagram_media_exists", AsyncMock(return_value=False)):
+                await bot_ctrl.cmd_republicar(upd, SimpleNamespace())
+
+            text_out = msg.reply_text.call_args.args[0]
+            self.assertIn("05. FITONCIDAS.mp4", text_out)
+            self.assertIn("https://drive.google.com/file/d/fid_fit/view", text_out)
+            self.assertIn("CAMINAR Y QUEMAR GRASA reel.mp4", text_out)
+            self.assertIn("https://drive.google.com/file/d/fid_deleted/view", text_out)
+            self.assertNotIn("06. NEUROTOXICO pitillo.mp4", text_out)
+            markup = msg.reply_text.call_args.kwargs["reply_markup"]
+            cb_data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+            self.assertIn("reopen_show_all:1", cb_data)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -346,6 +346,36 @@ async def fetch_recent_instagram_media(
         return []
 
 
+async def check_instagram_media_exists(
+    media_id: str,
+    access_token: str,
+) -> bool | None:
+    """Return True if `media_id` exists on IG, False if deleted/missing, or None on transient error."""
+    clean_id = (media_id or "").strip()
+    if not clean_id or not access_token.strip():
+        return None
+    endpoint = f"{GRAPH_API_BASE_URL}/{clean_id}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            response = await client.get(
+                endpoint,
+                params={"fields": "id", "access_token": access_token},
+            )
+            if not response.is_error:
+                payload = response.json()
+                return bool(isinstance(payload, dict) and payload.get("id"))
+            if response.status_code in {400, 404}:
+                err_txt = _extract_meta_error(response).lower()
+                if any(
+                    tok in err_txt
+                    for tok in ("does not exist", "unsupported get request", "cannot be loaded", "code=100", "code=24")
+                ):
+                    return False
+            return None
+    except Exception:
+        return None
+
+
 async def fetch_instagram_weekly_metrics(
     ig_user_id: str,
     access_token: str,
