@@ -2478,6 +2478,74 @@ class TestTelegramVideoSubmissionAndSmartRepublicar(unittest.IsolatedAsyncioTest
             cb_data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
             self.assertIn("reopen_show_all:1", cb_data)
 
+    async def test_cmd_status_shows_readable_queue_with_drive_links_instead_of_raw_job_ids(self) -> None:
+        from apscheduler.triggers.date import DateTrigger
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            future_dt = (bot_ctrl._get_reference_now() + timedelta(days=2)).replace(hour=19, minute=30, second=0, microsecond=0)
+
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Primitivos",
+                hook_title="Gancho",
+                caption="Texto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#Salud #Habitos #Energia #Metabolismo #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=future_dt.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=True,
+                ads_daily_budget_usd=4.0,
+                ads_duration_days=5,
+                ads_recommendation="SÍ",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto",
+            )
+            sess = ProposalSession(
+                proposal_id="854ceadc7c",
+                month_folder_id="m12",
+                file_metadata={"id": "fid_prim_7", "name": "07. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=prop,
+                status="scheduled",
+                doc_header="6. PRIMITIVOS",
+            )
+            bot_ctrl.pending_proposals["854ceadc7c"] = sess
+            bot_ctrl.scheduler.add_job(
+                bot_ctrl.execute_publication,
+                trigger=DateTrigger(run_date=future_dt),
+                args=["854ceadc7c"],
+                id="publish_854ceadc7c",
+            )
+
+            msg = MagicMock()
+            msg.reply_text = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                effective_message=msg,
+            )
+            await bot_ctrl.cmd_status(upd, SimpleNamespace())
+
+            status_out = msg.reply_text.call_args.args[0]
+            self.assertIn("6. PRIMITIVOS", status_out)
+            self.assertIn("07. PRIMITIVOS.mp4", status_out)
+            self.assertIn("https://drive.google.com/file/d/fid_prim_7/view", status_out)
+            self.assertIn("REELS · Ads", status_out)
+            self.assertIn("@nelhealthcoachoficial", status_out)
+            self.assertNotIn("publish_854ceadc7c", status_out)
+
 
 if __name__ == "__main__":
     unittest.main()

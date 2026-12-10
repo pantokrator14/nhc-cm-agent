@@ -2077,10 +2077,15 @@ class NelHealthCoachBot:
             job = jobs_by_pid.get(pid)
             if sess is not None:
                 prop = sess.proposal
+                file_id = str(sess.file_metadata.get("id", ""))
+                file_name = str(sess.file_metadata.get("name", ""))
+                media_type = prop.media_type
+                promote_in_ads = bool(prop.promote_in_ads)
+                publish_to_tiktok = bool(prop.publish_to_tiktok)
                 label = (
                     sess.doc_header
                     or sess.existing_doc_header
-                    or str(sess.file_metadata.get("name", ""))
+                    or file_name
                     or prop.short_title
                     or pid
                 )
@@ -2088,15 +2093,25 @@ class NelHealthCoachBot:
             elif payload is not None:
                 prop_dict = payload.get("proposal") or {}
                 file_meta = payload.get("file_metadata") or {}
+                file_id = str(file_meta.get("id") or "")
+                file_name = str(file_meta.get("name") or "")
+                media_type = str(prop_dict.get("media_type") or "")
+                promote_in_ads = bool(prop_dict.get("promote_in_ads", False))
+                publish_to_tiktok = bool(prop_dict.get("publish_to_tiktok", False))
                 label = (
                     str(payload.get("doc_header") or "")
                     or str(payload.get("existing_doc_header") or "")
-                    or str(file_meta.get("name") or "")
+                    or file_name
                     or str(prop_dict.get("short_title") or "")
                     or pid
                 )
                 raw_when = str(prop_dict.get("scheduled_time") or "")
             else:
+                file_id = ""
+                file_name = ""
+                media_type = ""
+                promote_in_ads = False
+                publish_to_tiktok = False
                 label = pid
                 raw_when = ""
 
@@ -2118,6 +2133,11 @@ class NelHealthCoachBot:
                     "proposal_id": pid,
                     "label": label,
                     "when": when_str,
+                    "file_id": file_id,
+                    "file_name": file_name,
+                    "media_type": media_type,
+                    "promote_in_ads": promote_in_ads,
+                    "publish_to_tiktok": publish_to_tiktok,
                     "session": sess,
                     "payload": payload,
                 }
@@ -2404,7 +2424,7 @@ class NelHealthCoachBot:
         proposal_id = self.awaiting_feedback_by_chat.pop(chat_id, None) or self.awaiting_feedback_proposal_id
         if not proposal_id or proposal_id not in self.pending_proposals:
             await message.reply_text(
-                "ℹ️ No hay ninguna edición pendiente. Usa /check para buscar archivos nuevos, /pautas para ver pautas sin publicar o /tendencias para ideas virales."
+                "ℹ️ No hay ninguna edición pendiente. Usa /resumen para ver tus pendientes, /check para buscar archivos nuevos, /pautas para pautas sin publicar o /status para ver la cola programada."
             )
             return
 
@@ -4219,22 +4239,22 @@ class NelHealthCoachBot:
             "(Reels, Imágenes y Carruseles) y reenvío comentarios/DMs de Instagram con respuestas asistidas "
             f"desde el webhook (puerto <b>{self.settings.webhook_port}</b>).\n"
             "Comandos disponibles:\n"
-            "• /check — Escanear la carpeta del mes, detectar pautas atrasadas y proponer archivos nuevos\n"
+            "• /resumen — Ver resumen corto de pendientes del día con paso a paso y botones\n"
+            "• /status — Ver estado técnico, propuestas sin aprobar y la cola exacta programada\n"
+            "• /pautas — Listar pautas del Doc aún sin publicar (editar fecha, caption, Ads o programar)\n"
+            "• /republicar — Listar pautas atrasadas y publicaciones borradas de IG para reabrir/reprogramar\n"
+            "• /check — Escanear Publicaciones en Drive ahora y proponer archivos nuevos\n"
             "• Enviar video (≤20 MB) por chat — Con caption opcional (se conserva tal cual) para armar la pauta y subirlo a Publicaciones\n"
+            "• /mensajes (o /dms) — Consultar DMs y solicitudes de mensajes en Instagram (últimos 30 días)\n"
+            "• /cancelar — Cancelar en lote publicaciones programadas en cola y/o propuestas sin aprobar\n"
+            "• /calendario — Ver agenda editorial de los próximos 14 días y huecos libres\n"
             "• /recursos — Escanear y listar archivos en Guías PDF y recursos en Drive\n"
-            "• /mensajes (o /dms) — Revisar DMs y solicitudes de mensajes pendientes en Instagram\n"
-            "• /pautas — Listar pautas del documento aún sin publicar (editar fecha, caption o publicar)\n"
-            "• /republicar — Reabrir una publicación ya marcada como publicada (p. ej. si cambiaste el video)\n"
-            "• /cancelar — Cancelar en lote las publicaciones programadas y/o propuestas pendientes\n"
-            "• /calendario — Ver agenda y huecos libres de los próximos 14 días\n"
             "• /sugerencias (o /suggest, /tendencias) — Analizar tendencias actuales y sugerir nuevas ideas virales\n"
             "• /guion [tema] — Generar un guion hablado listo para grabar y guardarlo en Drive\n"
             "• /metricas [anterior | semana N | fecha] — Generar informe semanal en Google Docs\n"
             "• /captures — Ver captures de estadísticas de TikTok guardados (o envía fotos al chat)\n"
             "• /token — Verificar vigencia y renovar META_ACCESS_TOKEN\n"
-            "• /id — Ver tu Chat ID personal con este bot (para los 3 administradores)\n"
-            "• /resumen — Ver resumen corto de pendientes del día y paso a paso para resolver\n"
-            "• /status — Ver propuestas pendientes y publicaciones programadas",
+            "• /id — Ver tu Chat ID personal con este bot",
             parse_mode=ParseMode.HTML,
         )
 
@@ -7021,9 +7041,8 @@ class NelHealthCoachBot:
             return
 
         pending = [s for s in self.pending_proposals.values() if s.status == "pending"]
-        scheduled_jobs = [
-            job for job in self.scheduler.get_jobs() if job.id.startswith("publish_")
-        ]
+        pending_ig = [s for s in self.pending_ig_interactions.values() if s.status == "pending"]
+        scheduled_entries = await self._collect_scheduled_entries()
 
         token_line = "• Meta Token: usa /token para verificar vencimiento"
         if self.last_meta_token_status is not None:
@@ -7036,32 +7055,58 @@ class NelHealthCoachBot:
                 token_line = f"• Meta Token: <b>✅ Válido ({st.days_remaining} días restantes)</b>"
 
         lines = [
-            "<b>📊 Estado del Agente</b>",
+            "<b>📊 Estado del Agente y Cola</b>",
             f"• Propuestas esperando aprobación: <b>{len(pending)}</b>",
-            f"• Comentarios/DMs pendientes: <b>{len([s for s in self.pending_ig_interactions.values() if s.status == 'pending'])}</b>",
-            f"• Publicaciones programadas: <b>{len(scheduled_jobs)}</b>",
+            f"• Comentarios/DMs pendientes en memoria: <b>{len(pending_ig)}</b>",
+            f"• Publicaciones programadas en cola: <b>{len(scheduled_entries)}</b>",
             token_line,
             f"• Administradores configurados: <b>{len(self.settings.telegram_admin_chat_ids)} chat(s)</b>",
             f"• Meta Ads público guardado: <code>{html.escape(self.settings.meta_saved_audience_name)}</code>",
             (
-                f"• TikTok (@nelhealtcoachoficial, Orgánico): <b>Configurado ({html.escape(self.settings.tiktok_publish_mode)})</b>"
+                f"• TikTok (@nelhealthcoachoficial, Orgánico): <b>Configurado ({html.escape(self.settings.tiktok_publish_mode)})</b>"
                 if self.settings.tiktok_enabled
-                else "• TikTok (@nelhealtcoachoficial, Orgánico): <i>Sin credenciales TIKTOK_* en .env</i>"
+                else "• TikTok (@nelhealthcoachoficial, Orgánico): <i>Sin credenciales TIKTOK_* en .env</i>"
             ),
         ]
-        for job in scheduled_jobs:
-            run_time = (
-                job.next_run_time.astimezone(self.settings.tzinfo).strftime("%Y-%m-%d %H:%M (%Z)")
-                if job.next_run_time
-                else "N/A"
-            )
-            lines.append(
-                f"  - <code>{html.escape(job.id)}</code> → <code>{html.escape(run_time)}</code>"
-            )
+
+        if scheduled_entries:
+            lines.append("\n<b>🕒 Cola programada:</b>")
+            for idx, item in enumerate(scheduled_entries, start=1):
+                when = html.escape(str(item.get("when") or "Sin fecha"))
+                label = html.escape(str(item.get("label") or item.get("proposal_id") or ""))
+                fid = str(item.get("file_id") or "")
+                fname = str(item.get("file_name") or "")
+                mtype = str(item.get("media_type") or "")
+                ads_tag = "Ads" if item.get("promote_in_ads") else "Orgánico"
+                meta_tags = " · ".join(p for p in (mtype, ads_tag) if p)
+                meta_suffix = f" [{html.escape(meta_tags)}]" if meta_tags else ""
+                file_part = (
+                    f"\n   📁 {_drive_file_link_html(fid, fname)}"
+                    if fname
+                    else ""
+                )
+                lines.append(
+                    f"{idx}. <code>{when}</code> — <b>{label}</b>{meta_suffix}{file_part}"
+                )
+        else:
+            lines.append("\n<i>No hay publicaciones programadas en cola actualmente.</i>")
+
+        if pending:
+            lines.append("\n<b>📝 Propuestas esperando aprobación:</b>")
+            for sess in pending[:6]:
+                pfid = str(sess.file_metadata.get("id", ""))
+                pfname = str(sess.file_metadata.get("name", sess.proposal_id))
+                ptitle = sess.proposal.short_title or pfname
+                lines.append(
+                    f"• <b>{html.escape(ptitle)}</b> — 📁 {_drive_file_link_html(pfid, pfname)}"
+                )
+            if len(pending) > 6:
+                lines.append(f"• <i>… y {len(pending) - 6} más</i>")
 
         await update.effective_message.reply_text(
             "\n".join(lines),
             parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
         )
 
 

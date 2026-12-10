@@ -281,7 +281,7 @@ async def run_monthly_drive_review(
                 await bot_controller.notify_info(
                     f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): no hay archivos nuevos pendientes en Drive "
                     "(todos los multimedia ya están publicados, programados o registrados en Pautas).\n\n"
-                    "Usa /pautas para ver las pautas pendientes de publicar o /status para ver la cola."
+                    "Usa /pautas para ver las pautas del Doc sin publicar, /status para ver la cola programada o /resumen para el resumen de pendientes."
                 )
             return
 
@@ -298,7 +298,7 @@ async def run_monthly_drive_review(
                 await bot_controller.notify_info(
                     f"✅ Escaneo completado (<code>{year_str}/{month_str}</code>): hay <b>{len(pending_files)}</b> archivo(s) "
                     f"que ya tienen propuesta enviada esperando tu aprobación en Telegram ({preview_names}{more}).\n\n"
-                    "Usa /status para ver el resumen o /pautas para revisar pautas existentes."
+                    "Usa /resumen para ver tus pendientes, /status para ver la cola o /pautas para revisar pautas del documento."
                 )
             return
 
@@ -558,22 +558,22 @@ async def run_agent(settings: Settings) -> None:
         try:
             await application.bot.set_my_commands(
                 [
-                    BotCommand("check", "Escanear Drive ahora y proponer archivos nuevos"),
+                    BotCommand("resumen", "Ver resumen corto de pendientes y paso a paso"),
+                    BotCommand("status", "Ver estado técnico, propuestas y cola programada"),
+                    BotCommand("pautas", "Listar pautas del Doc aún sin publicar"),
+                    BotCommand("republicar", "Listar atrasadas y borradas en IG para reabrir"),
+                    BotCommand("check", "Escanear Publicaciones en Drive y proponer nuevos"),
+                    BotCommand("mensajes", "Consultar DMs y solicitudes de mensajes en IG"),
+                    BotCommand("cancelar", "Cancelar publicaciones en cola o propuestas"),
+                    BotCommand("calendario", "Ver agenda de 14 días y huecos libres"),
                     BotCommand("recursos", "Ver y escanear Guías PDF y recursos en Drive"),
-                    BotCommand("mensajes", "Revisar DMs y solicitudes de mensajes en Instagram"),
-                    BotCommand("pautas", "Listar pautas del documento aún sin publicar"),
-                    BotCommand("resumen", "Ver resumen corto de pendientes del día"),
-                    BotCommand("republicar", "Reabrir una publicación para subir video nuevo y reprogramar"),
-                    BotCommand("cancelar", "Cancelar publicaciones programadas o propuestas pendientes"),
-                    BotCommand("calendario", "Ver agenda editorial de los próximos 14 días"),
-                    BotCommand("sugerencias", "Analizar tendencias y sugerir nuevas ideas virales"),
+                    BotCommand("sugerencias", "Analizar tendencias y sugerir ideas virales"),
                     BotCommand("guion", "Generar guion listo para grabar y guardarlo en Drive"),
                     BotCommand("metricas", "Generar informe semanal (opcional: anterior o semana N)"),
                     BotCommand("captures", "Ver captures de estadísticas de TikTok guardados"),
                     BotCommand("token", "Verificar vigencia y renovar META_ACCESS_TOKEN"),
                     BotCommand("id", "Ver tu Chat ID personal con este bot"),
-                    BotCommand("status", "Ver propuestas pendientes y publicaciones programadas"),
-                    BotCommand("help", "Mostrar ayuda y comandos disponibles"),
+                    BotCommand("help", "Mostrar ayuda y descripción real de cada comando"),
                 ]
             )
             await bot_controller._send_admin_message(
