@@ -509,8 +509,32 @@ async def run_agent(settings: Settings) -> None:
             next_run_time=datetime.now(settings.tzinfo) + timedelta(seconds=10),
             max_instances=1,
         )
+        async def scheduled_daily_summary(slot_label: str, notify_when_empty: bool) -> None:
+            try:
+                await bot_controller.send_daily_summary(
+                    slot_label=slot_label,
+                    notify_when_empty=notify_when_empty,
+                )
+            except Exception as sum_exc:
+                logger.warning("Error enviando resumen diario (%s): %s", slot_label, sum_exc)
+
+        for job_id, hour, minute, slot_label, notify_empty in (
+            ("daily_summary_0830_job", 8, 30, "Resumen de la mañana (08:30)", False),
+            ("daily_summary_1200_job", 12, 0, "Resumen del mediodía (12:00)", False),
+            ("daily_summary_2000_job", 20, 0, "Resumen de cierre (20:00)", True),
+        ):
+            scheduler.add_job(
+                scheduled_daily_summary,
+                trigger=CronTrigger(hour=hour, minute=minute, timezone=settings.tzinfo),
+                args=[slot_label, notify_empty],
+                id=job_id,
+                replace_existing=True,
+                max_instances=1,
+                misfire_grace_time=3600,
+            )
+
         logger.info(
-            "APScheduler iniciado (zona horaria %s): escaneo de Drive cada %d min + respaldo comentarios IG cada 2 min + respaldo DMs cada 3 min + informe semanal domingos 20:00 + chequeo diario de META_ACCESS_TOKEN.",
+            "APScheduler iniciado (zona horaria %s): escaneo de Drive cada %d min + respaldo comentarios IG cada 2 min + respaldo DMs cada 3 min + resúmenes diarios (08:30, 12:00, 20:00) + informe semanal domingos 20:00 + chequeo diario de META_ACCESS_TOKEN.",
             settings.timezone_name,
             DRIVE_POLL_INTERVAL_MINUTES,
         )
@@ -522,6 +546,7 @@ async def run_agent(settings: Settings) -> None:
                     BotCommand("recursos", "Ver y escanear Guías PDF y recursos en Drive"),
                     BotCommand("mensajes", "Revisar DMs y solicitudes de mensajes en Instagram"),
                     BotCommand("pautas", "Listar pautas del documento aún sin publicar"),
+                    BotCommand("resumen", "Ver resumen corto de pendientes del día"),
                     BotCommand("republicar", "Reabrir una publicación para subir video nuevo y reprogramar"),
                     BotCommand("cancelar", "Cancelar publicaciones programadas o propuestas pendientes"),
                     BotCommand("calendario", "Ver agenda editorial de los próximos 14 días"),
@@ -542,10 +567,11 @@ async def run_agent(settings: Settings) -> None:
                     f"• Drive YYYY/MM cada {DRIVE_POLL_INTERVAL_MINUTES} min (Reels, Imágenes y carpetas <code>(CARRUSEL)</code>)\n"
                     "• Ubicación IG fija: <code>California</code>\n"
                     "• Comentarios, DMs y Solicitudes de mensaje IG con respuestas asistidas activados\n"
+                    "• Resúmenes diarios de pendientes: 08:30, 12:00 y 20:00 hrs (y /resumen bajo demanda)\n"
                     "• Monitoreo diario preventivo de META_ACCESS_TOKEN activado\n"
                     "• Informe semanal de métricas: Domingos 20:00 hrs (acepta captures de TikTok por chat)\n"
                     f"• Webhook IG en puerto {settings.webhook_port}\n"
-                    "Comandos: /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /captures | /token | /id | /status"
+                    "Comandos: /resumen | /check | /recursos | /mensajes | /pautas | /republicar | /cancelar | /calendario | /sugerencias | /guion | /metricas | /captures | /token | /id | /status"
                 ),
                 parse_mode=ParseMode.HTML,
             )

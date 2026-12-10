@@ -2180,7 +2180,7 @@ def compute_next_numbering_and_filename(
     is_carousel: bool = False,
     is_story: bool = False,
 ) -> tuple[str, str]:
-    """Compute the next sequential doc header and Drive filename (`NN. Title.ext`)."""
+    """Compute the next sequential doc header and Drive filename (`NN. <original_filename>`)."""
     service = _get_drive_client(credentials_path)
     query = f"'{month_folder_id}' in parents and trashed = false"
     all_files: list[dict[str, Any]] = []
@@ -2234,22 +2234,30 @@ def compute_next_numbering_and_filename(
         if m_story:
             max_story_num = max(max_story_num, int(m_story.group(1)))
 
-    raw_title = re.sub(r"^\(CARRUSEL\)\s*", "", short_title, flags=re.IGNORECASE)
-    if is_story:
-        raw_title = re.sub(r"^(?:[\(\[]\s*)?(?:historias?|story|stories)(?:\s*[\)\]])?[\s._\-:]*", "", raw_title, flags=re.IGNORECASE)
-    clean_title = re.sub(r'[\\/:*?"<>|]+', "", raw_title).strip()[:60] or "Publicación"
-    ext = "" if is_carousel else (Path(original_filename).suffix or ".mp4")
-    carousel_tag = "(CARRUSEL) " if is_carousel else ""
+    # Keep the original Drive filename intact (never inject AI-suggested short_title/hook).
+    raw_original = (original_filename or "").strip()
+    unnumbered_name = re.sub(r"^\s*\d{1,3}\.\s+", "", raw_original).strip()
+    if not unnumbered_name:
+        ext_fallback = "" if is_carousel else (Path(raw_original).suffix or ".mp4")
+        unnumbered_name = f"Publicación{ext_fallback}"
+
+    if is_carousel:
+        base_doc_name = unnumbered_name
+    else:
+        suffix = Path(unnumbered_name).suffix
+        if suffix and suffix.lower() in SUPPORTED_EXTENSIONS:
+            base_doc_name = unnumbered_name[: -len(suffix)].strip() or "Publicación"
+        else:
+            base_doc_name = Path(unnumbered_name).stem.strip() or unnumbered_name
+
+    new_filename = f"{next_drive_num:02d}. {unnumbered_name}"
 
     if is_story:
-        doc_header = f"Historia {max_story_num + 1}: {clean_title}"
-        new_filename = f"{next_drive_num:02d}. Historia {clean_title}{ext}"
+        doc_header = f"Historia {max_story_num + 1}: {base_doc_name}"
     elif post_category.upper() == "PRO_TIP":
-        doc_header = f"Pro Tip {max_protip_num + 1}: {clean_title}"
-        new_filename = f"{next_drive_num:02d}. Pro tip {carousel_tag}{clean_title}{ext}"
+        doc_header = f"Pro Tip {max_protip_num + 1}: {base_doc_name}"
     else:
-        doc_header = f"{max_main_num + 1}. {clean_title}"
-        new_filename = f"{next_drive_num:02d}. {carousel_tag}{clean_title}{ext}"
+        doc_header = f"{max_main_num + 1}. {base_doc_name}"
 
     return doc_header, new_filename
 
@@ -2962,6 +2970,15 @@ def _match_entry_to_drive_file(
         doc_header = _normalize_match_text(str(rec.get("doc_header", "")))
         if norm_header and (matched == norm_header or doc_header == norm_header):
             return file_meta
+
+    norm_entry_title = _normalize_match_text(re.sub(r"^\s*\d{1,3}\.\s+", "", entry.short_title))
+    if norm_entry_title:
+        for file_meta in month_files:
+            raw_name = str(file_meta.get("name", ""))
+            stem = raw_name if file_meta.get("is_carousel") else Path(raw_name).stem
+            clean_stem = re.sub(r"^\s*\d{1,3}\.\s+", "", stem)
+            if _normalize_match_text(clean_stem) == norm_entry_title:
+                return file_meta
 
     entry_tokens = _stem_tokens(entry.short_title)
     if not entry_tokens:

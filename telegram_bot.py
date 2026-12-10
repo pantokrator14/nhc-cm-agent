@@ -871,9 +871,18 @@ class NelHealthCoachBot:
         user = update.effective_user
         if user is None:
             return "Admin"
-        if user.username:
-            return f"@{user.username}"
-        return user.full_name or str(user.id)
+        full_name = str(getattr(user, "full_name", "") or "").strip()
+        if full_name:
+            return full_name
+        first_name = str(getattr(user, "first_name", "") or "").strip()
+        last_name = str(getattr(user, "last_name", "") or "").strip()
+        combined = " ".join(part for part in (first_name, last_name) if part).strip()
+        if combined:
+            return combined
+        username = str(getattr(user, "username", "") or "").strip()
+        if username:
+            return f"@{username}"
+        return str(getattr(user, "id", "") or "Admin")
 
     async def _broadcast_admin_message(
         self,
@@ -1517,6 +1526,10 @@ class NelHealthCoachBot:
             await self._handle_republish_callback(update, query, target_id)
             return
 
+        if action == "summary_open":
+            await self._handle_summary_callback(update, query, target_id)
+            return
+
         if action in {
             "tt_report",
             "tt_mv_prev",
@@ -1549,6 +1562,7 @@ class NelHealthCoachBot:
 
         file_name = str(session.file_metadata.get("name", session.file_metadata.get("id")))
         chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
+        actor = self._resolve_admin_actor_name(update)
         actor = self._resolve_admin_actor_name(update)
 
         if action == "toggle_tiktok":
@@ -1636,6 +1650,7 @@ class NelHealthCoachBot:
                     dm_learning_ctx,
                     self.settings.website_url,
                     resources_ctx,
+                    requester_name=actor,
                 )
                 session.proposal = revision.proposal
                 learned = await self._record_dm_learning_if_changed(
@@ -1648,7 +1663,7 @@ class NelHealthCoachBot:
                     note = f"{note}\n🧠 Aprendí de tu edición en el DM para futuras propuestas.".strip()
                 await self._send_session_card(
                     session,
-                    header="✅ Cambio aplicado exactamente según tu indicación",
+                    header=f"✅ Cambio aplicado exactamente según indicación de {actor}",
                     ai_note=note,
                     reply_markup=self._build_session_keyboard(session, show_force_apply=False),
                 )
@@ -1684,7 +1699,7 @@ class NelHealthCoachBot:
                 await query.edit_message_text(
                     text=self._format_session_html(
                         session,
-                        header=f"💾 Documento Pautas actualizado ({doc_header or final_name}) — Sin programar envío aún",
+                        header=f"💾 Documento Pautas actualizado por {actor} ({doc_header or final_name}) — Sin programar envío aún",
                     ),
                     parse_mode=ParseMode.HTML,
                     reply_markup=None,
@@ -1824,6 +1839,7 @@ class NelHealthCoachBot:
             return
 
         chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
+        actor = self._resolve_admin_actor_name(update)
         file_name = str(session.file_metadata.get("name", session.file_metadata.get("id", "")))
         header_label = session.doc_header or session.existing_doc_header
         edit_session = ProposalSession(
@@ -2205,6 +2221,7 @@ class NelHealthCoachBot:
         if message is None or not message.text:
             return
         chat_id = update.effective_chat.id if update.effective_chat else self.settings.telegram_admin_chat_id
+        actor = self._resolve_admin_actor_name(update)
 
         pending_refine_id = self.awaiting_ig_refine_by_chat.pop(chat_id, None)
         if pending_refine_id:
@@ -2254,7 +2271,6 @@ class NelHealthCoachBot:
             if not custom_reply:
                 await message.reply_text("⚠️ El texto de respuesta está vacío. Intenta de nuevo.")
                 return
-            actor = self._resolve_admin_actor_name(update)
             await self._send_ig_interaction_reply(
                 ig_session,
                 custom_reply,
@@ -2295,19 +2311,19 @@ class NelHealthCoachBot:
             learned = await self._record_dm_learning_if_changed(
                 session,
                 previous_dm=prev_dm,
-                feedback=f"Edición directa de Manuel para el DM de '{session.proposal.short_title}'",
+                feedback=f"Edición directa de {actor} para el DM de '{session.proposal.short_title}'",
             )
             await self._sync_proposal_cards(
                 session,
-                header="🔄 Propuesta anterior reemplazada por edición de DM",
+                header=f"🔄 Propuesta anterior reemplazada por edición de DM ({actor})",
                 reply_markup=None,
             )
-            ai_note = "Mensaje DM actualizado exactamente con tu texto."
+            ai_note = f"Mensaje DM actualizado exactamente con el texto de {actor}."
             if learned:
                 ai_note += "\n🧠 Guardé este ejemplo en memoria para que las futuras propuestas generen DMs más acordes a tu estilo."
             await self._send_session_card(
                 session,
-                header="✉️ Mensaje DM actualizado",
+                header=f"✉️ Mensaje DM actualizado por {actor}",
                 ai_note=ai_note,
                 reply_markup=self._build_session_keyboard(session),
             )
@@ -2333,7 +2349,7 @@ class NelHealthCoachBot:
         if self.awaiting_feedback_proposal_id == proposal_id:
             self.awaiting_feedback_proposal_id = None
         session.last_feedback = feedback
-        session.revision_history.append(feedback)
+        session.revision_history.append(f"[{actor}]: {feedback}")
         await message.reply_text("🧠 Analizando tu solicitud con criterio estratégico...")
 
         try:
@@ -2368,6 +2384,7 @@ class NelHealthCoachBot:
                 dm_learning_ctx,
                 self.settings.website_url,
                 resources_ctx,
+                requester_name=actor,
             )
             session.proposal = revision.proposal
             learned = await self._record_dm_learning_if_changed(
@@ -2378,15 +2395,15 @@ class NelHealthCoachBot:
 
             await self._sync_proposal_cards(
                 session,
-                header="🔄 Propuesta anterior reemplazada por revisión",
+                header=f"🔄 Propuesta anterior reemplazada por revisión de {actor}",
                 reply_markup=None,
             )
 
             is_alternative = revision.ai_assessment == "ALTERNATIVE_SUGGESTED"
             header = (
-                "💡 Alternativa estratégica sugerida"
+                f"💡 Alternativa estratégica sugerida (para {actor})"
                 if is_alternative
-                else "✏️ Propuesta actualizada"
+                else f"✏️ Propuesta actualizada (por {actor})"
             )
             note = revision.reasoning_message
             if learned:
@@ -3073,9 +3090,9 @@ class NelHealthCoachBot:
             await self._send_session_card(
                 session,
                 header=(
-                    f"🚀 Publicando ahora ({entry.header})"
+                    f"🚀 Publicando ahora por {actor} ({entry.header})"
                     if run_immediately
-                    else f"✅ Programado ({entry.header}) para {scheduled_dt.isoformat()}"
+                    else f"✅ Programado por {actor} ({entry.header}) para {scheduled_dt.isoformat()}"
                 ),
                 reply_markup=None if run_immediately else self._build_scheduled_keyboard(session.proposal_id),
             )
@@ -3126,7 +3143,7 @@ class NelHealthCoachBot:
                 )
             self.cached_unpublished_pautas.pop(target_id, None)
             await self._send_admin_message(
-                f"☑️ Marcada <b>{html.escape(entry.header)}</b> como ya publicada. "
+                f"☑️ Marcada por {html.escape(actor)} <b>{html.escape(entry.header)}</b> como ya publicada. "
                 "Usa /pautas para ver las restantes."
             )
 
@@ -3377,9 +3394,43 @@ class NelHealthCoachBot:
                     return str(fid), str(meta.get("name", fid))
             return "", ""
 
+        # Detect renamed entry headers (same caption or same hook+fecha+horario) so
+        # updating a Doc title never mistakenly unschedules an active job.
+        added_keys = [k for k in current_entries_by_key if k not in prev_snapshot]
+        removed_keys = [k for k in prev_snapshot if k not in current_entries_by_key]
+        renamed_new_to_old: dict[str, str] = {}
+        used_old_keys: set[str] = set()
+        for new_k in added_keys:
+            new_s = current_snaps_by_key[new_k]
+            new_cap = _normalize_match_text(str(new_s.get("caption", "")))
+            new_hook = _normalize_match_text(str(new_s.get("hook_title", "")))
+            for old_k in removed_keys:
+                if old_k in used_old_keys:
+                    continue
+                old_s = prev_snapshot[old_k]
+                old_cap = _normalize_match_text(str(old_s.get("caption", "")))
+                old_hook = _normalize_match_text(str(old_s.get("hook_title", "")))
+                same_caption = bool(new_cap and old_cap and new_cap == old_cap)
+                same_story_sig = bool(
+                    new_hook
+                    and old_hook
+                    and new_hook == old_hook
+                    and str(new_s.get("fecha_raw", "")) == str(old_s.get("fecha_raw", ""))
+                    and str(new_s.get("horario_raw", "")) == str(old_s.get("horario_raw", ""))
+                )
+                if same_caption or same_story_sig:
+                    renamed_new_to_old[new_k] = old_k
+                    used_old_keys.add(old_k)
+                    break
+
         for h_key, entry in current_entries_by_key.items():
             new_snap = current_snaps_by_key[h_key]
-            old_snap = prev_snapshot.get(h_key)
+            renamed_from_old_key = renamed_new_to_old.get(h_key)
+            old_snap = (
+                prev_snapshot.get(renamed_from_old_key)
+                if renamed_from_old_key is not None
+                else prev_snapshot.get(h_key)
+            )
 
             if old_snap is None:
                 matched_fid, matched_fname = _find_recorded_file(entry.header)
@@ -3402,19 +3453,32 @@ class NelHealthCoachBot:
                 detected_events.append(event)
                 continue
 
-            if old_snap.get("fingerprint") == new_snap.get("fingerprint"):
+            if old_snap.get("fingerprint") == new_snap.get("fingerprint") and renamed_from_old_key is None:
                 continue
 
             changed_fields = diff_guideline_snapshots(old_snap, new_snap)
+            if renamed_from_old_key is not None:
+                changed_fields = ["Título en Doc", *changed_fields]
             if not changed_fields:
                 continue
 
+            old_header_for_match = (
+                str(old_snap.get("header", ""))
+                if renamed_from_old_key is not None
+                else entry.header
+            )
             matched_sessions = self._find_sessions_for_guideline(
                 month_folder_id=month_folder_id,
-                header=entry.header,
-                short_title=entry.short_title,
+                header=old_header_for_match,
+                short_title=str(old_snap.get("short_title", "")) or entry.short_title,
             )
-            matched_fid, matched_fname = _find_recorded_file(entry.header)
+            if renamed_from_old_key is not None:
+                for sess in matched_sessions:
+                    sess.doc_header = entry.header
+                    sess.existing_doc_header = entry.header
+            matched_fid, matched_fname = _find_recorded_file(old_header_for_match)
+            if not matched_fid and renamed_from_old_key is not None:
+                matched_fid, matched_fname = _find_recorded_file(entry.header)
             action_notes: list[str] = []
 
             for sess in matched_sessions:
@@ -3573,7 +3637,7 @@ class NelHealthCoachBot:
             detected_events.append(event)
 
         for h_key, old_snap in prev_snapshot.items():
-            if h_key in current_entries_by_key:
+            if h_key in current_entries_by_key or h_key in used_old_keys:
                 continue
             old_header = str(old_snap.get("header", h_key))
             old_title = str(old_snap.get("short_title", ""))
@@ -4084,6 +4148,7 @@ class NelHealthCoachBot:
             "• /captures — Ver captures de estadísticas de TikTok guardados (o envía fotos al chat)\n"
             "• /token — Verificar vigencia y renovar META_ACCESS_TOKEN\n"
             "• /id — Ver tu Chat ID personal con este bot (para los 3 administradores)\n"
+            "• /resumen — Ver resumen corto de pendientes del día y paso a paso para resolver\n"
             "• /status — Ver propuestas pendientes y publicaciones programadas",
             parse_mode=ParseMode.HTML,
         )
@@ -4154,6 +4219,376 @@ class NelHealthCoachBot:
         except Exception as exc:
             logger.exception("Error ejecutando /recursos: %s", exc)
             await self.notify_error(f"Error consultando Guías PDF y recursos: {exc}")
+
+    async def _collect_daily_summary_snapshot(self) -> dict[str, Any]:
+        """Gather actionable pending items (overdue/unscheduled Pautas, proposals, IG replies, tokens)."""
+        now = self._get_reference_now()
+        today = now.date()
+        year_str = now.strftime("%Y")
+        month_str = now.strftime("%m")
+        creds = self.settings.google_application_credentials
+
+        pending_proposals = [
+            s for s in self.pending_proposals.values() if s.status == "pending"
+        ]
+
+        pending_ig: list[IgInteractionSession] = []
+        for sess in self.pending_ig_interactions.values():
+            if sess.status != "pending":
+                continue
+            already_done = await asyncio.to_thread(
+                is_comment_processed,
+                sess.event_id,
+                self.settings.state_file_path,
+            )
+            if already_done:
+                sess.status = "ignored"
+                continue
+            pending_ig.append(sess)
+
+        overdue_pautas: list[UnpublishedGuidelineItem] = []
+        unscheduled_pautas: list[UnpublishedGuidelineItem] = []
+        today_scheduled: list[str] = []
+        seen_today_labels: set[str] = set()
+
+        def _add_today_label(label: str, dt_val: datetime) -> None:
+            clean = label.strip()
+            key = f"{clean.lower()}|{dt_val.strftime('%H:%M')}"
+            if clean and key not in seen_today_labels:
+                seen_today_labels.add(key)
+                today_scheduled.append(f"{dt_val.strftime('%H:%M')} — {clean}")
+
+        try:
+            resolution = await asyncio.to_thread(
+                ensure_current_month_folder,
+                self.settings.drive_root_folder_id,
+                year_str,
+                month_str,
+                creds,
+                False,
+            )
+            if resolution.folder_id:
+                month_folder_id = resolution.folder_id
+                guidelines_text = await asyncio.to_thread(
+                    get_monthly_guidelines,
+                    month_folder_id,
+                    creds,
+                )
+                month_files = await asyncio.to_thread(
+                    list_month_media_files,
+                    month_folder_id,
+                    creds,
+                )
+                recent_ig: list[dict[str, Any]] = []
+                try:
+                    recent_ig = await fetch_recent_instagram_media(
+                        ig_user_id=self.settings.ig_user_id,
+                        access_token=self._get_effective_meta_token(),
+                        limit=50,
+                    )
+                except Exception as ig_exc:
+                    logger.debug("Resumen diario omitió cruce con IG por error transitorio: %s", ig_exc)
+
+                unpublished = await asyncio.to_thread(
+                    find_unpublished_guidelines,
+                    guidelines_text,
+                    month_files,
+                    self.settings.state_file_path,
+                    recent_ig,
+                    self._active_scheduler_file_ids(),
+                    now,
+                )
+                for item in unpublished:
+                    if item.has_active_job:
+                        if item.entry.scheduled_dt is not None:
+                            local_dt = (
+                                item.entry.scheduled_dt.astimezone(now.tzinfo)
+                                if item.entry.scheduled_dt.tzinfo
+                                else item.entry.scheduled_dt.replace(tzinfo=now.tzinfo)
+                            )
+                            if local_dt.date() == today:
+                                _add_today_label(item.entry.header, local_dt)
+                    elif item.is_overdue:
+                        overdue_pautas.append(item)
+                    else:
+                        unscheduled_pautas.append(item)
+        except Exception as exc:
+            logger.warning("No se pudo consultar Pautas/Drive en resumen diario: %s", exc)
+
+        jobs = self.scheduler.get_jobs() if self.scheduler is not None else []
+        for job in jobs:
+            if not job.id.startswith("publish_") or job.next_run_time is None:
+                continue
+            local_run = job.next_run_time.astimezone(now.tzinfo)
+            if local_run.date() != today:
+                continue
+            pid = job.id.removeprefix("publish_")
+            sess = self.pending_proposals.get(pid)
+            label = (
+                (sess.doc_header or sess.existing_doc_header or str(sess.file_metadata.get("name", pid)))
+                if sess is not None
+                else pid
+            )
+            _add_today_label(label, local_run)
+
+        token_alerts: list[str] = []
+        if self.last_meta_token_status is not None:
+            st = self.last_meta_token_status
+            if not st.is_valid:
+                token_alerts.append("Meta Access Token inválido o vencido → usa /token")
+            elif not st.is_permanent and st.days_remaining is not None and st.days_remaining <= 7:
+                token_alerts.append(f"Meta Token vence en {st.days_remaining} día(s) → usa /token")
+        if self.last_google_oauth_status is not None:
+            gst = self.last_google_oauth_status
+            if gst.enabled and (not gst.is_valid or gst.needs_renewal):
+                token_alerts.append("Token OAuth de Google Drive por renovar (revisa /token o consola)")
+
+        has_pending = bool(
+            overdue_pautas
+            or unscheduled_pautas
+            or pending_proposals
+            or pending_ig
+            or token_alerts
+        )
+        return {
+            "now": now,
+            "overdue_pautas": overdue_pautas,
+            "unscheduled_pautas": unscheduled_pautas,
+            "pending_proposals": pending_proposals,
+            "pending_ig": pending_ig,
+            "today_scheduled": today_scheduled,
+            "token_alerts": token_alerts,
+            "has_pending": has_pending,
+        }
+
+    def _format_daily_summary_html_and_markup(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        slot_label: str = "",
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        now: datetime = snapshot["now"]
+        overdue_pautas: list[UnpublishedGuidelineItem] = snapshot["overdue_pautas"]
+        unscheduled_pautas: list[UnpublishedGuidelineItem] = snapshot["unscheduled_pautas"]
+        pending_proposals: list[ProposalSession] = snapshot["pending_proposals"]
+        pending_ig: list[IgInteractionSession] = snapshot["pending_ig"]
+        today_scheduled: list[str] = snapshot["today_scheduled"]
+        token_alerts: list[str] = snapshot["token_alerts"]
+        has_pending: bool = snapshot["has_pending"]
+
+        title_label = slot_label.strip() or f"Resumen de pendientes ({now.strftime('%H:%M')})"
+        if not has_pending:
+            lines = [
+                f"📋 <b>{html.escape(title_label)}</b>",
+                "",
+                "✅ <b>Todo al día, no hay pendientes por resolver.</b>",
+            ]
+            if today_scheduled:
+                lines.append(
+                    "📅 <b>En cola para hoy:</b> "
+                    + ", ".join(f"<code>{html.escape(x)}</code>" for x in today_scheduled[:4])
+                )
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔄 Actualizar resumen", callback_data="summary_open:refresh")]]
+            )
+            return "\n".join(lines), kb
+
+        lines = [f"📋 <b>{html.escape(title_label)}</b>"]
+        if today_scheduled:
+            lines.append(
+                "📅 <b>En cola hoy:</b> "
+                + ", ".join(f"<code>{html.escape(x)}</code>" for x in today_scheduled[:3])
+            )
+
+        if overdue_pautas:
+            lines.append(f"\n⏰ <b>Pautas atrasadas ({len(overdue_pautas)}):</b>")
+            for item in overdue_pautas[:4]:
+                when = " ".join(p for p in (item.entry.fecha_raw, item.entry.horario_raw) if p) or "Sin fecha"
+                lines.append(
+                    f"• <code>{html.escape(item.entry.header)}</code> (<i>{html.escape(when)}</i>)"
+                )
+            if len(overdue_pautas) > 4:
+                lines.append(f"• <i>… y {len(overdue_pautas) - 4} más</i>")
+            lines.append(
+                "👉 <i>Paso a paso:</i> pulsa <b>📋 Ver /pautas</b> → elige la pauta → cambia fecha o pulsa <b>Publicar ahora</b>."
+            )
+
+        if unscheduled_pautas:
+            lines.append(f"\n🗓️ <b>Pautas del Doc sin programar en cola ({len(unscheduled_pautas)}):</b>")
+            for item in unscheduled_pautas[:4]:
+                when = " ".join(p for p in (item.entry.fecha_raw, item.entry.horario_raw) if p) or "Sin fecha"
+                lines.append(
+                    f"• <code>{html.escape(item.entry.header)}</code> (<i>{html.escape(when)}</i>)"
+                )
+            if len(unscheduled_pautas) > 4:
+                lines.append(f"• <i>… y {len(unscheduled_pautas) - 4} más</i>")
+            lines.append(
+                "👉 <i>Paso a paso:</i> pulsa <b>📋 Ver /pautas</b> → abre la pauta → pulsa <b>Programar en su fecha</b>."
+            )
+
+        if pending_proposals:
+            lines.append(f"\n📝 <b>Propuestas nuevas esperando aprobación ({len(pending_proposals)}):</b>")
+            names = [
+                f"<code>{html.escape(str(s.file_metadata.get('name', s.proposal_id)))}</code>"
+                for s in pending_proposals[:4]
+            ]
+            extra = f" <i>(+{len(pending_proposals) - 4} más)</i>" if len(pending_proposals) > 4 else ""
+            lines.append("• " + ", ".join(names) + extra)
+            lines.append(
+                "👉 <i>Paso a paso:</i> pulsa <b>📝 Ver propuestas</b> → revisa la tarjeta y pulsa <b>Aprobar</b> o <b>Pedir Cambio</b>."
+            )
+
+        if pending_ig:
+            lines.append(f"\n💬 <b>Comentarios / DMs IG sin responder ({len(pending_ig)}):</b>")
+            for ig_sess in pending_ig[:4]:
+                kind = "DM" if ig_sess.interaction_type == "DM" else "Comentario"
+                snippet = ig_sess.message_text.replace("\n", " ").strip()
+                if len(snippet) > 48:
+                    snippet = snippet[:45].rstrip() + "..."
+                lines.append(
+                    f"• <code>{html.escape(ig_sess.sender_label)}</code> ({kind}): <i>\"{html.escape(snippet)}\"</i>"
+                )
+            if len(pending_ig) > 4:
+                lines.append(f"• <i>… y {len(pending_ig) - 4} más</i>")
+            lines.append(
+                "👉 <i>Paso a paso:</i> pulsa <b>💬 Ver mensajes IG</b> → elige una respuesta sugerida o escribe una propia."
+            )
+
+        if token_alerts:
+            lines.append("\n🔑 <b>Alertas técnicas:</b>")
+            for alert in token_alerts:
+                lines.append(f"• {html.escape(alert)}")
+
+        button_rows: list[list[InlineKeyboardButton]] = []
+        if overdue_pautas or unscheduled_pautas:
+            button_rows.append(
+                [InlineKeyboardButton("📋 Ver /pautas", callback_data="summary_open:pautas")]
+            )
+        if pending_proposals:
+            button_rows.append(
+                [InlineKeyboardButton("📝 Ver propuestas pendientes", callback_data="summary_open:proposals")]
+            )
+        if pending_ig:
+            button_rows.append(
+                [InlineKeyboardButton("💬 Ver mensajes IG", callback_data="summary_open:ig")]
+            )
+        button_rows.append(
+            [InlineKeyboardButton("🔄 Actualizar resumen", callback_data="summary_open:refresh")]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(button_rows)
+
+    async def send_daily_summary(
+        self,
+        *,
+        slot_label: str = "",
+        notify_when_empty: bool = False,
+        reply_target: Any | None = None,
+    ) -> bool:
+        """Build and send the compact actionable summary; stay silent when empty unless requested."""
+        snapshot = await self._collect_daily_summary_snapshot()
+        if not snapshot["has_pending"] and not notify_when_empty:
+            logger.debug("Resumen '%s': sin pendientes; no se envía notificación.", slot_label)
+            return False
+
+        text, markup = self._format_daily_summary_html_and_markup(
+            snapshot,
+            slot_label=slot_label,
+        )
+        if reply_target is not None:
+            await reply_target.reply_text(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+        else:
+            await self._broadcast_admin_message(
+                text,
+                reply_markup=markup,
+            )
+        return True
+
+    async def _handle_summary_callback(
+        self,
+        update: Update,
+        query: Any,
+        target: str,
+    ) -> None:
+        if target == "pautas":
+            await self._render_pautas_list_and_send()
+            return
+
+        if target == "proposals":
+            pending = [s for s in self.pending_proposals.values() if s.status == "pending"]
+            if not pending:
+                await query.message.reply_text("ℹ️ Ya no hay propuestas nuevas esperando aprobación.")
+                return
+            for sess in pending[:5]:
+                await self._send_session_card(
+                    sess,
+                    header="📸 Propuesta pendiente de aprobación",
+                    reply_markup=self._build_session_keyboard(sess),
+                )
+            if len(pending) > 5:
+                await query.message.reply_text(
+                    f"ℹ️ Mostrando 5 de {len(pending)} propuestas pendientes. Aprueba o descarta estas para continuar."
+                )
+            return
+
+        if target == "ig":
+            active_ig: list[IgInteractionSession] = []
+            for sess in self.pending_ig_interactions.values():
+                if sess.status != "pending":
+                    continue
+                if await asyncio.to_thread(
+                    is_comment_processed,
+                    sess.event_id,
+                    self.settings.state_file_path,
+                ):
+                    sess.status = "ignored"
+                    continue
+                active_ig.append(sess)
+            if not active_ig:
+                await query.message.reply_text(
+                    "ℹ️ No hay comentarios ni DMs pendientes en memoria. Usa /mensajes para consultar Instagram en vivo."
+                )
+                return
+            for ig_sess in active_ig[:5]:
+                sent_map = await self._broadcast_admin_message(
+                    self._format_ig_interaction_html(ig_sess),
+                    reply_markup=self._build_ig_interaction_keyboard(ig_sess),
+                )
+                ig_sess.admin_messages = sent_map
+            if len(active_ig) > 5:
+                await query.message.reply_text(
+                    f"ℹ️ Mostrando 5 de {len(active_ig)} mensajes pendientes."
+                )
+            return
+
+        if target == "refresh":
+            await self.send_daily_summary(
+                slot_label="Resumen actualizado",
+                notify_when_empty=True,
+                reply_target=query.message,
+            )
+
+    async def cmd_resumen(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        if not self._is_authorized_admin(update):
+            return
+        await update.effective_message.reply_text("📋 Preparando resumen de pendientes...")
+        try:
+            await self.send_daily_summary(
+                slot_label="Resumen de pendientes",
+                notify_when_empty=True,
+                reply_target=update.effective_message,
+            )
+        except Exception as exc:
+            logger.exception("Error ejecutando /resumen: %s", exc)
+            await self.notify_error(f"Error generando el resumen de pendientes: {exc}")
 
     async def cmd_pautas(
         self,
@@ -6055,6 +6490,7 @@ def register_handlers(application: Application, bot_controller: NelHealthCoachBo
     application.add_handler(CommandHandler(["captures", "tiktok_stats"], bot_controller.cmd_captures))
     application.add_handler(CommandHandler("token", bot_controller.cmd_token))
     application.add_handler(CommandHandler("id", bot_controller.cmd_id))
+    application.add_handler(CommandHandler(["resumen", "pendientes_hoy"], bot_controller.cmd_resumen))
     application.add_handler(CommandHandler("status", bot_controller.cmd_status))
     application.add_handler(CallbackQueryHandler(bot_controller.handle_callback))
     application.add_handler(

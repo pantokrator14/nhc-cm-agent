@@ -1847,5 +1847,377 @@ class TestTikTokCaptureWorkflow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Captures de TikTok incluidos:</b> 2", admin_text)
 
 
+class TestActorDisplayAndRequesterIdentification(unittest.IsolatedAsyncioTestCase):
+    def test_resolve_admin_actor_name_prefers_full_name_over_username(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            upd_full = SimpleNamespace(
+                effective_user=SimpleNamespace(
+                    id=1001,
+                    username="j_adamm28",
+                    full_name="Julio José Adam Martínez",
+                    first_name="Julio José",
+                    last_name="Adam Martínez",
+                )
+            )
+            self.assertEqual(
+                bot_ctrl._resolve_admin_actor_name(upd_full),
+                "Julio José Adam Martínez",
+            )
+
+            upd_parts = SimpleNamespace(
+                effective_user=SimpleNamespace(
+                    id=1002,
+                    username="j_adamm28",
+                    first_name="Julio",
+                    last_name="Martínez",
+                )
+            )
+            self.assertEqual(bot_ctrl._resolve_admin_actor_name(upd_parts), "Julio Martínez")
+
+            upd_only_user = SimpleNamespace(
+                effective_user=SimpleNamespace(id=1003, username="j_adamm28")
+            )
+            self.assertEqual(bot_ctrl._resolve_admin_actor_name(upd_only_user), "@j_adamm28")
+
+    async def test_revision_passes_requester_name_to_gemini_prompt(self) -> None:
+        from gemini_agent import PostProposal, RevisionResult, revise_post_proposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            mock_tg_bot.edit_message_text = AsyncMock()
+            future_dt = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Biología",
+                hook_title="Gancho",
+                caption="Texto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#Salud #Habitos #Energia #Metabolismo #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=future_dt.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto",
+            )
+            sess = ProposalSession(
+                proposal_id="rev_julio_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "f_1", "name": "PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+                guidelines_text="=== PAUTAS ===",
+                proposal=prop,
+                status="pending",
+                admin_messages={1001: 601},
+            )
+            bot_ctrl.pending_proposals["rev_julio_1"] = sess
+            bot_ctrl.awaiting_feedback_by_chat[1001] = "rev_julio_1"
+
+            captured_prompt: dict[str, str] = {}
+
+            def _fake_generate_content(**kwargs):
+                captured_prompt["contents"] = kwargs.get("contents", "")
+                cfg = kwargs.get("config")
+                captured_prompt["sys"] = getattr(cfg, "system_instruction", "")
+                return SimpleNamespace(
+                    parsed=RevisionResult(
+                        ai_assessment="ACCEPTED",
+                        reasoning_message="Buena idea, Julio. Aplicado.",
+                        proposal=prop,
+                    ),
+                    text="",
+                )
+
+            fake_client = MagicMock()
+            fake_client.models.generate_content.side_effect = _fake_generate_content
+
+            msg = MagicMock()
+            msg.text = "Cámbialo a las 19:30"
+            msg.reply_text = AsyncMock()
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(
+                    id=1001,
+                    username="j_adamm28",
+                    full_name="Julio José Adam Martínez",
+                ),
+                effective_message=msg,
+            )
+
+            with patch("telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS ==="), patch(
+                "gemini_agent._resolve_client_and_model",
+                return_value=(fake_client, "gemini-test"),
+            ):
+                await bot_ctrl.handle_admin_text(upd, SimpleNamespace())
+
+            self.assertIn("Julio José Adam Martínez", captured_prompt["contents"])
+            self.assertIn("dirígete a esta persona como 'Julio'", captured_prompt["contents"])
+            self.assertIn("NUNCA asumas que el interlocutor es Manuel", captured_prompt["sys"])
+            # Also ensure direct call without requester_name still works cleanly
+            with patch(
+                "gemini_agent._resolve_client_and_model",
+                return_value=(fake_client, "gemini-test"),
+            ):
+                res = revise_post_proposal("PAUTAS", {"id": "1", "name": "a.mp4"}, prop, "ok")
+                self.assertEqual(res.ai_assessment, "ACCEPTED")
+
+    async def test_sync_manual_guideline_changes_handles_header_rename_without_unscheduling(self) -> None:
+        from apscheduler.triggers.date import DateTrigger
+        from drive_service import load_scheduled_sessions, save_scheduled_session
+        from gemini_agent import PostProposal
+        from telegram_bot import ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, _ = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            tz = bot_ctrl.settings.tzinfo
+            dt1 = (datetime.now(tz) + timedelta(days=2)).replace(hour=19, minute=30, second=0, microsecond=0)
+
+            doc_v1 = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "6. Biología primitiva en mundo moderno\n"
+                f"Fecha: {dt1.strftime('%d/%m/%Y')}\n"
+                f"Horario: {dt1.strftime('%H:%M')} hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Tu cuerpo no está enfermo\n"
+                "Caption:\nTexto único de prueba.\n"
+                "Hashtags: #Salud #Habitos #Energia #Metabolismo #NelHealthCoach\n"
+            )
+            doc_v2 = doc_v1.replace("6. Biología primitiva en mundo moderno", "6. PRIMITIVOS")
+
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Biología primitiva",
+                hook_title="Tu cuerpo no está enfermo",
+                caption="Texto único de prueba.",
+                hashtags="#Salud #Habitos #Energia #Metabolismo #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=dt1.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto",
+            )
+            sess = ProposalSession(
+                proposal_id="sched_rename_1",
+                month_folder_id="month_1",
+                file_metadata={"id": "fid_prim", "name": "07. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+                guidelines_text=doc_v1,
+                proposal=prop,
+                status="scheduled",
+                doc_header="6. Biología primitiva en mundo moderno",
+            )
+            bot_ctrl.pending_proposals["sched_rename_1"] = sess
+            save_scheduled_session("sched_rename_1", bot_ctrl._serialize_session(sess), bot_ctrl.settings.state_file_path)
+            bot_ctrl.scheduler.add_job(
+                bot_ctrl.execute_publication,
+                trigger=DateTrigger(run_date=dt1),
+                args=["sched_rename_1"],
+                id="publish_sched_rename_1",
+            )
+
+            await bot_ctrl.sync_manual_guideline_changes(month_folder_id="month_1", guidelines_text=doc_v1)
+            events = await bot_ctrl.sync_manual_guideline_changes(month_folder_id="month_1", guidelines_text=doc_v2)
+
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["change_type"], "modified")
+            self.assertIsNotNone(bot_ctrl.scheduler.get_job("publish_sched_rename_1"))
+            self.assertEqual(sess.status, "scheduled")
+            self.assertEqual(sess.doc_header, "6. PRIMITIVOS")
+            saved = load_scheduled_sessions(bot_ctrl.settings.state_file_path)
+            self.assertEqual(saved["sched_rename_1"]["doc_header"], "6. PRIMITIVOS")
+
+
+class TestDailySummaryAndResumenCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_summary_silent_when_empty_for_morning_noon_but_replies_at_evening_and_cmd(self) -> None:
+        from drive_service import MonthFolderResolution
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS DEL MES ==="
+            ), patch("telegram_bot.list_month_media_files", return_value=[]), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                # 08:30 / 12:00 -> silent when no pending items
+                sent_morning = await bot_ctrl.send_daily_summary(
+                    slot_label="Resumen de la mañana (08:30)",
+                    notify_when_empty=False,
+                )
+                self.assertFalse(sent_morning)
+                mock_tg_bot.send_message.assert_not_awaited()
+
+                # 20:00 -> sends "no hay pendientes"
+                sent_evening = await bot_ctrl.send_daily_summary(
+                    slot_label="Resumen de cierre (20:00)",
+                    notify_when_empty=True,
+                )
+                self.assertTrue(sent_evening)
+                evening_text = mock_tg_bot.send_message.call_args_list[-1].kwargs["text"]
+                self.assertIn("no hay pendientes", evening_text)
+
+                # /resumen command -> replies with "no hay pendientes"
+                msg = MagicMock()
+                msg.reply_text = AsyncMock()
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=1001),
+                    effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                    effective_message=msg,
+                )
+                await bot_ctrl.cmd_resumen(upd, SimpleNamespace())
+                self.assertGreaterEqual(msg.reply_text.await_count, 2)
+                self.assertIn("no hay pendientes", msg.reply_text.call_args_list[-1].args[0])
+
+    async def test_daily_summary_lists_pending_items_with_action_buttons_and_callbacks(self) -> None:
+        from drive_service import MonthFolderResolution
+        from gemini_agent import PostProposal
+        from telegram_bot import IgInteractionSession, ProposalSession
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.scheduler = AsyncIOScheduler(timezone=bot_ctrl.settings.tzinfo)
+            now = bot_ctrl._get_reference_now()
+            overdue_dt = (now - timedelta(hours=4)).replace(microsecond=0)
+            future_dt = (now + timedelta(days=2)).replace(microsecond=0)
+
+            pautas_text = (
+                "=== PAUTAS DEL MES ===\n\n"
+                "4. FITONCIDAS\n"
+                f"Fecha: {overdue_dt.strftime('%d/%m/%Y')}\n"
+                f"Horario: {overdue_dt.strftime('%H:%M')} hrs\n"
+                "Pauta en Meta Ads: Orgánico.\n"
+                "Título / Gancho: Respira naturaleza\n"
+                "Caption:\nTexto atrasado.\n"
+                "Hashtags: #Salud #Habitos #Energia #Metabolismo #NelHealthCoach\n"
+            )
+            month_files = [
+                {"id": "f_fit", "name": "05. FITONCIDAS.mp4", "mimeType": "video/mp4"},
+            ]
+
+            prop = PostProposal(
+                content_summary="Resumen",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="Electrolitos",
+                hook_title="Gancho",
+                caption="Texto.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#Salud #Habitos #Energia #Metabolismo #NelHealthCoach",
+                trend_alignment="Trend",
+                media_type="REELS",
+                scheduled_time=future_dt.isoformat(),
+                schedule_reasoning="Razón",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Texto",
+            )
+            bot_ctrl.pending_proposals["prop_1"] = ProposalSession(
+                proposal_id="prop_1",
+                month_folder_id="m1",
+                file_metadata={"id": "f_elec", "name": "MITO ELECTROLITOS.mp4", "mimeType": "video/mp4"},
+                guidelines_text=pautas_text,
+                proposal=prop,
+                status="pending",
+            )
+            bot_ctrl.pending_ig_interactions["ig_1"] = IgInteractionSession(
+                interaction_id="ig_1",
+                event_id="dm_1",
+                interaction_type="DM",
+                sender_id="u_1",
+                sender_label="@ana_salud",
+                message_text="Hola Manuel, quiero información sobre el reto",
+                suggested_replies=["¡Hola Ana!"],
+                reasoning="Consulta sobre programa",
+                status="pending",
+            )
+
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value=pautas_text
+            ), patch("telegram_bot.list_month_media_files", return_value=month_files), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                sent = await bot_ctrl.send_daily_summary(
+                    slot_label="Resumen de la mañana (08:30)",
+                    notify_when_empty=False,
+                )
+
+            self.assertTrue(sent)
+            call_kwargs = mock_tg_bot.send_message.call_args_list[-1].kwargs
+            summary_text = call_kwargs["text"]
+            self.assertIn("Pautas atrasadas (1)", summary_text)
+            self.assertIn("4. FITONCIDAS", summary_text)
+            self.assertIn("Propuestas nuevas esperando aprobación (1)", summary_text)
+            self.assertIn("MITO ELECTROLITOS.mp4", summary_text)
+            self.assertIn("Comentarios / DMs IG sin responder (1)", summary_text)
+            self.assertIn("@ana_salud", summary_text)
+            self.assertIn("Paso a paso:", summary_text)
+
+            markup = call_kwargs["reply_markup"]
+            cb_data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+            self.assertIn("summary_open:pautas", cb_data)
+            self.assertIn("summary_open:proposals", cb_data)
+            self.assertIn("summary_open:ig", cb_data)
+            self.assertIn("summary_open:refresh", cb_data)
+
+            # Verify callbacks resend pending cards cleanly
+            query_prop = MagicMock()
+            query_prop.data = "summary_open:proposals"
+            query_prop.answer = AsyncMock()
+            query_prop.message = MagicMock()
+            query_prop.message.reply_text = AsyncMock()
+            upd_prop = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                callback_query=query_prop,
+            )
+            await bot_ctrl.handle_callback(upd_prop, SimpleNamespace())
+            self.assertIn("MITO ELECTROLITOS.mp4", mock_tg_bot.send_message.call_args_list[-1].kwargs["text"])
+
+            query_ig = MagicMock()
+            query_ig.data = "summary_open:ig"
+            query_ig.answer = AsyncMock()
+            query_ig.message = MagicMock()
+            query_ig.message.reply_text = AsyncMock()
+            upd_ig = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, full_name="Julio José Adam Martínez"),
+                callback_query=query_ig,
+            )
+            await bot_ctrl.handle_callback(upd_ig, SimpleNamespace())
+            self.assertIn("@ana_salud", mock_tg_bot.send_message.call_args_list[-1].kwargs["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

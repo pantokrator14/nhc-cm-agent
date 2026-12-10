@@ -670,6 +670,49 @@ class TestDriveWeeksAndGuidelinesLogic(unittest.TestCase):
             self.assertEqual(upd_reqs[0]["deleteContentRange"]["range"], {"startIndex": 25, "endIndex": 80})
             self.assertEqual(upd_reqs[1]["insertText"]["location"]["index"], 84)
 
+    def test_compute_next_numbering_preserves_original_filename_without_ai_title(self) -> None:
+        mock_drive = MagicMock()
+        mock_drive.files().list().execute.return_value = {
+            "files": [
+                {"id": "1", "name": "04. PREVIO.mp4", "mimeType": "video/mp4"},
+            ]
+        }
+        guidelines = "1. Apertura\n2. Camino\n3. Sol\nPro Tip 1: Agua\n"
+        with patch.object(drive_service, "_get_drive_client", return_value=mock_drive):
+            # MAIN reel
+            hdr_main, fname_main = drive_service.compute_next_numbering_and_filename(
+                month_folder_id="m1",
+                guidelines_text=guidelines,
+                post_category="MAIN",
+                short_title="Fitoncidas y pies descalzos",
+                original_filename="FITONCIDAS.mp4",
+            )
+            self.assertEqual(hdr_main, "4. FITONCIDAS")
+            self.assertEqual(fname_main, "05. FITONCIDAS.mp4")
+
+            # PRO_TIP video
+            hdr_pt, fname_pt = drive_service.compute_next_numbering_and_filename(
+                month_folder_id="m1",
+                guidelines_text=guidelines,
+                post_category="PRO_TIP",
+                short_title="Tu dieta es tu biología",
+                original_filename="DIETA post carrusel.mp4",
+            )
+            self.assertEqual(hdr_pt, "Pro Tip 2: DIETA post carrusel")
+            self.assertEqual(fname_pt, "05. DIETA post carrusel.mp4")
+
+            # CAROUSEL folder
+            hdr_car, fname_car = drive_service.compute_next_numbering_and_filename(
+                month_folder_id="m1",
+                guidelines_text=guidelines,
+                post_category="PRO_TIP",
+                short_title="Electrolitos naturales",
+                original_filename="(CARRUSEL) Electrolitos v1.2",
+                is_carousel=True,
+            )
+            self.assertEqual(hdr_car, "Pro Tip 2: (CARRUSEL) Electrolitos v1.2")
+            self.assertEqual(fname_car, "05. (CARRUSEL) Electrolitos v1.2")
+
 
 if __name__ == "__main__":
     unittest.main()

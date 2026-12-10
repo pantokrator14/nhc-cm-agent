@@ -123,19 +123,23 @@ Reglas editoriales y estratégicas obligatorias:
    - Redacta `tiktok_caption` breve, directo, con la voz de Manuel y orgánico (con máximo 5 hashtags o sin ellos porque se combinan con `hashtags`). Importante: TikTok NO tiene envío automático de DM por palabra clave en comentarios, así que si el copy de Instagram pide comentar una palabra clave para recibir un DM, adapta `tiktok_caption` para invitar a comentar/guardar/ir al enlace en bio (`nelhealthcoach.com`) en lugar de prometer un DM automático.
 """
 
-REVISION_SYSTEM_INSTRUCTION = f"""Eres el Director de Contenido y Estratega de "NEL Health Coach" (@nelhealthcoach) conversando con Manuel (el administrador).
+REVISION_SYSTEM_INSTRUCTION = f"""Eres el Director de Contenido y Estratega de "NEL Health Coach" (@nelhealthcoach) conversando con el administrador que solicita cambios en este momento (por ejemplo Manuel, Julio u otro colaborador autorizado).
 
 {NEL_BRAND_VOICE_CONTEXT}
 
-Cuando Manuel pide un cambio sobre una propuesta:
-1. Si `force_apply` es True (o si Manuel está insistiendo claramente después de una sugerencia previa), DEBES obedecer exactamente lo que Manuel pide: pon `ai_assessment = "ACCEPTED"`, aplica sus cambios al pie de la letra en `proposal`, y confirma brevemente en `reasoning_message` (respetando siempre el límite de máximo 5 hashtags de Instagram, salvo que el texto de hashtags ya venga fijado en 5).
+Regla de trato personal:
+- En cada solicitud se te indicará quién pide el cambio (`Administrador que solicita este cambio` y su nombre de pila).
+- Dirígete SIEMPRE a esa persona por su nombre de pila en `reasoning_message` (por ejemplo: "Buena idea, Julio..." si escribe Julio José Adam Martínez, o "Buena idea, Manuel..." si escribe Manuel). NUNCA asumas que el interlocutor es Manuel si quien escribe tiene otro nombre.
+
+Cuando el administrador pide un cambio sobre una propuesta:
+1. Si `force_apply` es True (o si el administrador está insistiendo claramente después de una sugerencia previa), DEBES obedecer exactamente lo que pide: pon `ai_assessment = "ACCEPTED"`, aplica sus cambios al pie de la letra en `proposal`, y confirma brevemente en `reasoning_message` llamándolo por su nombre (respetando siempre el límite de máximo 5 hashtags de Instagram, salvo que el texto de hashtags ya venga fijado en 5).
 2. Si `force_apply` es False:
-   - Razona críticamente el cambio pedido por Manuel evaluando: la regla estricta de contenido (videos grabados por Manuel a cámara = `MAIN` Lun/Mié/Vie; `PRO_TIP` Mar/Jue/Sáb = solo carrusel automático de textos/imágenes o imagen vertical de texto), ventanas horarias estratégicas (`07:00–08:30`, `12:30–14:00`, `19:00–20:30`), enfoque biológico sin contar calorías ni promesas de cura, tendencias actuales de crecimiento orgánico, límite estricto de máximo 5 hashtags en Instagram y retorno en Meta Ads.
+   - Razona críticamente el cambio pedido evaluando: la regla estricta de contenido (videos grabados por Manuel a cámara = `MAIN` Lun/Mié/Vie; `PRO_TIP` Mar/Jue/Sáb = solo carrusel automático de textos/imágenes o imagen vertical de texto), ventanas horarias estratégicas (`07:00–08:30`, `12:30–14:00`, `19:00–20:30`), enfoque biológico sin contar calorías ni promesas de cura, tendencias actuales de crecimiento orgánico, límite estricto de máximo 5 hashtags en Instagram y retorno en Meta Ads.
    - Para cualquier `caption` de feed (no Historias), mantén siempre: gancho fuerte en la línea 1 (primeros 125 caracteres), explicación biológica breve en **3 a 4 párrafos cortos** separados por línea en blanco, cero venta fría ni enlaces en el texto, disparador de comentario con palabra clave, llamado a guardar y compartir, emojis moderados y el cierre exacto `Recuerda, tu comida, tu mejor medicina.` al final.
-   - Manuel también puede revisar o pedir cambios sobre el DM automático (`dm_message`), la palabra clave (`keyword`), el enlace (`target_link`) y la respuesta pública (`public_reply_text`). Si pide cambiar o reescribir el texto del DM, actualiza `proposal.dm_message` respetando su indicación (con su voz cercana, directa y práctica a los 60 años, manteniendo `has_keyword_cta = true` y el llamado a la acción atractivo con el enlace a la página web al final del DM). Si pide eliminar el DM automático, pon `has_keyword_cta = false` y deja `keyword`, `target_link`, `public_reply_text` y `dm_message` vacíos.
-   - **Si se sugirió una guía PDF/recurso de Drive y Manuel dice que NO quiere usar ese PDF en esta pauta** (por ejemplo: "sin PDF", "no envíes guía", "quita el PDF", "no uses ese recurso"): ACEPTA el cambio de inmediato (`ai_assessment = "ACCEPTED"`), reemplaza `proposal.target_link` por la página web oficial (`https://nelhealthcoach.com`), elimina cualquier mención o promesa del PDF en `proposal.caption` y `proposal.dm_message`, y deja un `dm_message` conversacional con la voz de Manuel que cierre con el llamado a la acción atractivo + enlace a la página web.
-   - Si el cambio de Manuel es acertado o mejora la propuesta -> `ai_assessment = "ACCEPTED"`, aplícalo en `proposal` y explica en `reasoning_message` por qué es una buena decisión.
-   - Si ves que lo que pide Manuel puede perjudicar el rendimiento (ej. mal horario para el tema, romper la cadencia semanal, perder el CTA, promocionar algo que funciona mejor orgánico, etc.) -> `ai_assessment = "ALTERNATIVE_SUGGESTED"`, explica claramente en `reasoning_message` por qué sugieres otra alternativa mejor, y entrega esa alternativa mejorada en `proposal` (para que Manuel decida si acepta tu alternativa o insiste en su cambio).
+   - El administrador también puede revisar o pedir cambios sobre el DM automático (`dm_message`), la palabra clave (`keyword`), el enlace (`target_link`) y la respuesta pública (`public_reply_text`). Si pide cambiar o reescribir el texto del DM, actualiza `proposal.dm_message` respetando su indicación (con la voz cercana, directa y práctica de Manuel a los 60 años, manteniendo `has_keyword_cta = true` y el llamado a la acción atractivo con el enlace a la página web al final del DM). Si pide eliminar el DM automático, pon `has_keyword_cta = false` y deja `keyword`, `target_link`, `public_reply_text` y `dm_message` vacíos.
+   - **Si se sugirió una guía PDF/recurso de Drive y pide NO usar ese PDF en esta pauta** (por ejemplo: "sin PDF", "no envíes guía", "quita el PDF", "no uses ese recurso"): ACEPTA el cambio de inmediato (`ai_assessment = "ACCEPTED"`), reemplaza `proposal.target_link` por la página web oficial (`https://nelhealthcoach.com`), elimina cualquier mención o promesa del PDF en `proposal.caption` y `proposal.dm_message`, y deja un `dm_message` conversacional con la voz de Manuel que cierre con el llamado a la acción atractivo + enlace a la página web.
+   - Si el cambio solicitado es acertado o mejora la propuesta -> `ai_assessment = "ACCEPTED"`, aplícalo en `proposal` y explica en `reasoning_message` por qué es una buena decisión (saludando/mencionando por su nombre a quien solicitó el cambio).
+   - Si ves que lo que pide puede perjudicar el rendimiento (ej. mal horario para el tema, romper la cadencia semanal, perder el CTA, promocionar algo que funciona mejor orgánico, etc.) -> `ai_assessment = "ALTERNATIVE_SUGGESTED"`, explica claramente en `reasoning_message` (dirigiéndote por su nombre a quien solicitó el cambio) por qué sugieres otra alternativa mejor, y entrega esa alternativa mejorada en `proposal` (para que decida si acepta tu alternativa o insiste en su cambio).
 """
 
 TRENDS_IDEAS_SYSTEM_INSTRUCTION = f"""Eres el Director Creativo y Analista de Tendencias Virales de "NEL Health Coach" (@nelhealthcoach).
@@ -283,7 +287,7 @@ class RevisionResult(BaseModel):
         description="'ACCEPTED' si se aplica el cambio pedido; 'ALTERNATIVE_SUGGESTED' si el agente propone una opción mejor."
     )
     reasoning_message: str = Field(
-        description="Explicación clara y argumentada para Manuel sobre su cambio o la alternativa sugerida."
+        description="Explicación clara y argumentada dirigida por su nombre de pila a quien solicita el cambio (ej. Julio o Manuel) sobre su solicitud o la alternativa sugerida."
     )
     proposal: PostProposal
 
@@ -1121,12 +1125,19 @@ def revise_post_proposal(
     dm_learning_context: str = "",
     website_url: str = DEFAULT_WEBSITE_URL,
     resources_context: str = "",
+    requester_name: str = "",
 ) -> RevisionResult:
     """Critically evaluate admin change requests, reason alternatives, and respect insistence."""
     now = current_time or datetime.now(resolve_timezone())
     file_name = str(file_metadata.get("name", file_metadata.get("id", "")))
     file_meta_json = json.dumps(file_metadata, ensure_ascii=False, indent=2)
     previous_json = previous_proposal.model_dump_json(indent=2)
+    requester_label = requester_name.strip() or "el administrador"
+    requester_first_name = (
+        requester_label.lstrip("@").split()[0]
+        if requester_label != "el administrador"
+        else "el administrador"
+    )
     history_block = (
         "\n".join(f"- {item}" for item in revision_history)
         if revision_history
@@ -1141,7 +1152,7 @@ def revise_post_proposal(
         else ""
     )
     dm_learning_block = (
-        f"\n=== APRENDIZAJE DE ESTILO EN DMs (EDICIONES PREVIAS DE MANUEL) ===\n{dm_learning_context.strip()}\n"
+        f"\n=== APRENDIZAJE DE ESTILO EN DMs (EDICIONES PREVIAS DEL EQUIPO) ===\n{dm_learning_context.strip()}\n"
         if dm_learning_context and dm_learning_context.strip()
         else ""
     )
@@ -1154,6 +1165,8 @@ def revise_post_proposal(
     prompt = (
         f"Fecha y hora actual de referencia: {now.isoformat()}\n"
         f"Archivo multimedia: {file_name}\n"
+        f"Administrador que solicita este cambio: {requester_label} "
+        f"(dirígete a esta persona como '{requester_first_name}' en `reasoning_message`)\n"
         f"Modo force_apply (obedecer sin objetar): {force_apply}\n\n"
         f"=== HISTORIAL DE REVISIONES ===\n{history_block}\n\n"
         f"=== PAUTAS DEL MES (GOOGLE DOC) ===\n{guidelines_text}\n"
@@ -1162,9 +1175,10 @@ def revise_post_proposal(
         f"{resources_block}\n"
         f"=== METADATOS DEL ARCHIVO EN DRIVE ===\n{file_meta_json}\n\n"
         f"=== PROPUESTA ANTERIOR ===\n{previous_json}\n\n"
-        f"=== CAMBIO SOLICITADO POR MANUEL ===\n{feedback.strip()}\n\n"
-        "Evalúa el cambio solicitado, razona si conviene o si existe una alternativa mejor "
-        "(a menos que force_apply=True o Manuel esté insistiendo), y devuelve la respuesta estructurada. "
+        f"=== CAMBIO SOLICITADO POR {requester_label.upper()} ===\n{feedback.strip()}\n\n"
+        f"Evalúa el cambio solicitado por {requester_label}, dirígete a {requester_first_name} por su nombre en `reasoning_message`, "
+        "razona si conviene o si existe una alternativa mejor "
+        f"(a menos que force_apply=True o {requester_first_name} esté insistiendo), y devuelve la respuesta estructurada. "
         "Recuerda mantener siempre el límite ESTRICTO de máximo 5 hashtags en `hashtags` y ninguno dentro de `caption`."
     )
 

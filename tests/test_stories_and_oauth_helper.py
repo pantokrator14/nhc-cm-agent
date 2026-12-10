@@ -89,15 +89,15 @@ class TestStoryDetectionAndNormalization(unittest.TestCase):
                 month_folder_id="month_1",
                 guidelines_text=guidelines,
                 post_category="MAIN",
-                short_title="Historia Orinar",
+                short_title="Gancho Inventado Por IA",
                 original_filename="historia ORINAR.mp4",
                 is_story=True,
             )
-        self.assertEqual(header, "Historia 2: Orinar")
-        self.assertEqual(filename, "17. Historia Orinar.mp4")
+        self.assertEqual(header, "Historia 2: historia ORINAR")
+        self.assertEqual(filename, "17. historia ORINAR.mp4")
         self.assertEqual(
-            drive_service._match_entry_header("Historia 2: Orinar"),
-            ("PRO_TIP", "Orinar"),
+            drive_service._match_entry_header("Historia 2: historia ORINAR"),
+            ("PRO_TIP", "historia ORINAR"),
         )
 
 
