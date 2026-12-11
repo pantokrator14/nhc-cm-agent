@@ -420,6 +420,7 @@ def _empty_state() -> dict[str, Any]:
         "guideline_snapshots": {},
         "manual_guideline_changes": [],
         "tiktok_weekly_snapshots": {},
+        "admin_profiles": {},
     }
 
 
@@ -484,6 +485,11 @@ def _normalize_state_shape(data: Any) -> dict[str, Any]:
         "tiktok_weekly_snapshots": (
             data["tiktok_weekly_snapshots"]
             if isinstance(data.get("tiktok_weekly_snapshots"), dict)
+            else {}
+        ),
+        "admin_profiles": (
+            data["admin_profiles"]
+            if isinstance(data.get("admin_profiles"), dict)
             else {}
         ),
     }
@@ -698,6 +704,50 @@ def get_effective_meta_token(
     if persisted and (expires_at == 0 or expires_at > time.time() + 60):
         return persisted
     return env_clean
+
+
+def get_admin_profiles(state_path: Path | str | None = None) -> dict[str, dict[str, str]]:
+    """Return cached Telegram admin identity profiles keyed by `str(chat_id)`."""
+    state = load_state(state_path)
+    raw = state.get("admin_profiles")
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for key, val in raw.items():
+        if isinstance(val, dict):
+            result[str(key)] = {str(k): str(v) for k, v in val.items() if v is not None}
+    return result
+
+
+def save_admin_profile(
+    chat_id: int,
+    profile: dict[str, str],
+    state_path: Path | str | None = None,
+) -> None:
+    """Persist a Telegram admin profile (`username`, `full_name`, etc.) if changed."""
+    clean_profile = {
+        str(k): str(v).strip()
+        for k, v in profile.items()
+        if v is not None and str(v).strip()
+    }
+    if not clean_profile:
+        return
+    key = str(chat_id)
+    path = _get_state_path(state_path)
+    with _STATE_LOCK:
+        try:
+            state = _read_state_unlocked(path)
+        except DriveServiceError:
+            state = _empty_state()
+        profiles = state.setdefault("admin_profiles", {})
+        if not isinstance(profiles, dict):
+            profiles = {}
+            state["admin_profiles"] = profiles
+        existing = profiles.get(key)
+        if isinstance(existing, dict) and existing == clean_profile:
+            return
+        profiles[key] = clean_profile
+        _save_state_unlocked(state, path)
 
 
 LOCATION_ROTATION_OPTIONS: tuple[str, ...] = ("California",)

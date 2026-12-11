@@ -68,6 +68,7 @@ from drive_service import (
     format_manual_guideline_changes_context,
     format_resources_catalog_context,
     format_tiktok_week_key,
+    get_admin_profiles,
     get_dm_learning_memory,
     get_effective_meta_token,
     get_guideline_month_snapshot,
@@ -106,6 +107,7 @@ from drive_service import (
     resolve_metrics_reference_dt,
     resolve_month_publications_folder_id,
     revoke_public_permission,
+    save_admin_profile,
     save_guideline_month_snapshot,
     save_performance_memory,
     save_scheduled_session,
@@ -616,6 +618,7 @@ class NelHealthCoachBot:
         self._capture_batches: dict[int, CaptureBatch] = {}
         self._capture_batch_ids: dict[str, list[str]] = {}
         self.capture_batch_delay_seconds: float = 2.5
+        self._known_admin_profiles: dict[int, dict[str, str]] = {}
 
     def _serialize_session(self, session: ProposalSession) -> dict[str, Any]:
         return {
@@ -879,14 +882,151 @@ class NelHealthCoachBot:
             state_path=self.settings.state_file_path,
         )
 
+    @staticmethod
+    def _clean_str_attr(obj: Any, attr: str) -> str:
+        val = getattr(obj, attr, None)
+        return val.strip() if isinstance(val, str) else ""
+
+    @classmethod
+    def _extract_profile_from_obj(cls, obj: Any) -> dict[str, str]:
+        if obj is None:
+            return {}
+        username = cls._clean_str_attr(obj, "username").lstrip("@")
+        full_name = cls._clean_str_attr(obj, "full_name")
+        first_name = cls._clean_str_attr(obj, "first_name")
+        last_name = cls._clean_str_attr(obj, "last_name")
+        if not full_name and (first_name or last_name):
+            full_name = " ".join(p for p in (first_name, last_name) if p).strip()
+        profile: dict[str, str] = {}
+        if username:
+            profile["username"] = username
+        if full_name:
+            profile["full_name"] = full_name
+        if first_name:
+            profile["first_name"] = first_name
+        if last_name:
+            profile["last_name"] = last_name
+        return profile
+
+    def _profile_matches_tech_admin(self, profile: dict[str, str]) -> bool:
+        if not profile:
+            return False
+        username = str(profile.get("username", "") or "").lstrip("@").strip().lower()
+        target_usernames = {
+            u.lstrip("@").strip().lower()
+            for u in self.settings.telegram_tech_admin_usernames
+            if u.lstrip("@").strip()
+        }
+        if username and username in target_usernames:
+            return True
+
+        target_names = {
+            _normalize_match_text(name)
+            for name in self.settings.telegram_tech_admin_names
+            if name.strip()
+        }
+        if not target_names:
+            return False
+        combined_name = " ".join(
+            p for p in (profile.get("first_name", ""), profile.get("last_name", "")) if p
+        ).strip()
+        for candidate in (profile.get("full_name", ""), combined_name):
+            if candidate and _normalize_match_text(candidate) in target_names:
+                return True
+        return False
+
+    def _store_admin_profile(self, chat_id: int, profile: dict[str, str]) -> None:
+        if not profile:
+            return
+        existing = self._known_admin_profiles.get(chat_id)
+        if existing == profile:
+            return
+        self._known_admin_profiles[chat_id] = dict(profile)
+        try:
+            save_admin_profile(chat_id, profile, self.settings.state_file_path)
+        except Exception as exc:
+            logger.debug("No se pudo guardar perfil de admin %s en state.json: %s", chat_id, exc)
+
+    def _record_admin_profile_from_update(self, update: Update) -> None:
+        chat = getattr(update, "effective_chat", None)
+        if chat is None or not isinstance(getattr(chat, "id", None), int):
+            return
+        profile = self._extract_profile_from_obj(getattr(update, "effective_user", None))
+        if not profile:
+            profile = self._extract_profile_from_obj(chat)
+        if profile:
+            self._store_admin_profile(chat.id, profile)
+
+    def _get_cached_tech_admin_chat_ids(self) -> list[int]:
+        if self.settings.telegram_tech_admin_chat_ids:
+            return list(dict.fromkeys(self.settings.telegram_tech_admin_chat_ids))
+        persisted: dict[str, dict[str, str]] = {}
+        try:
+            persisted = get_admin_profiles(self.settings.state_file_path)
+        except Exception:
+            persisted = {}
+        matched: list[int] = []
+        for cid in self.settings.telegram_admin_chat_ids:
+            profile = self._known_admin_profiles.get(cid) or persisted.get(str(cid), {})
+            if profile and cid not in self._known_admin_profiles:
+                self._known_admin_profiles[cid] = dict(profile)
+            if self._profile_matches_tech_admin(profile):
+                matched.append(cid)
+        return matched
+
+    async def _resolve_tech_admin_chat_ids(self) -> list[int]:
+        """Return chat IDs authorized to receive technical OAuth/key renewal alerts."""
+        cached = self._get_cached_tech_admin_chat_ids()
+        if cached:
+            return cached
+
+        if self.application is not None and hasattr(self.application.bot, "get_chat"):
+            for cid in self.settings.telegram_admin_chat_ids:
+                try:
+                    chat_obj = await self.application.bot.get_chat(cid)
+                except Exception as exc:
+                    logger.debug("No se pudo consultar get_chat(%s) para identificar admin técnico: %s", cid, exc)
+                    continue
+                profile = self._extract_profile_from_obj(chat_obj)
+                if profile:
+                    self._store_admin_profile(cid, profile)
+                    if self._profile_matches_tech_admin(profile) and cid not in cached:
+                        cached.append(cid)
+        return cached
+
+    @staticmethod
+    def _is_credential_or_oauth_alert(message: str) -> bool:
+        norm = _normalize_match_text(message)
+        keywords = (
+            "oauth",
+            "invalid_grant",
+            "meta_access_token",
+            "error validating access token",
+            "tiktok_refresh_token",
+            "tiktok_client_",
+            "renovando token",
+            "renovar token",
+            "token expiro",
+            "token expirado",
+            "token vencido",
+            "token invalido",
+            "google_oauth_setup",
+            "estado de credenciales",
+        )
+        return any(kw in norm for kw in keywords)
+
     def _is_authorized_admin(self, update: Update) -> bool:
         chat = update.effective_chat
-        if chat is None or chat.id not in self.settings.telegram_admin_chat_ids:
+        allowed_ids = set(self.settings.telegram_admin_chat_ids) | set(
+            self.settings.telegram_tech_admin_chat_ids
+        )
+        if chat is None or chat.id not in allowed_ids:
             logger.warning(
                 "Acceso ignorado de chat_id no autorizado: %s",
                 chat.id if chat else "None",
             )
             return False
+        self._record_admin_profile_from_update(update)
         return True
 
     def _resolve_admin_actor_name(self, update: Update) -> str:
@@ -981,6 +1121,53 @@ class NelHealthCoachBot:
         primary_id = self.settings.telegram_admin_chat_id
         return sent.get(primary_id) or next(iter(sent.values()))
 
+    async def _send_tech_admin_message(
+        self,
+        text: str,
+        reply_markup: InlineKeyboardMarkup | None = None,
+        parse_mode: str | None = ParseMode.HTML,
+        target_chat_id: int | None = None,
+    ) -> int | None:
+        """Send technical OAuth/key reminders strictly to the designated tech admin(s) only."""
+        if self.application is None:
+            raise RuntimeError("Telegram Application no inicializada.")
+
+        tech_ids = await self._resolve_tech_admin_chat_ids()
+        if target_chat_id is not None:
+            recipients = [target_chat_id] if (not tech_ids or target_chat_id in tech_ids) else tech_ids
+        else:
+            recipients = tech_ids
+
+        if not recipients:
+            logger.warning(
+                "Omitiendo envío de alerta OAuth/claves: no se identificó al administrador técnico "
+                "(@j_adamm28 / Julio José Adam Martínez). Configura TELEGRAM_TECH_ADMIN_CHAT_IDS en .env."
+            )
+            return None
+
+        sent: dict[int, int] = {}
+        last_exc: Exception | None = None
+        for chat_id in recipients:
+            try:
+                msg = await self.application.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode=parse_mode,
+                    disable_web_page_preview=True,
+                )
+                sent[chat_id] = msg.message_id
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "No se pudo enviar alerta técnica a chat_id=%s: %s",
+                    chat_id,
+                    exc,
+                )
+        if not sent and last_exc is not None:
+            raise last_exc
+        return next(iter(sent.values())) if sent else None
+
     async def _send_session_card(
         self,
         session: ProposalSession,
@@ -1037,11 +1224,13 @@ class NelHealthCoachBot:
             )
 
     async def notify_error(self, message: str) -> None:
-        """Send an error alert to the Telegram admin chat."""
+        """Send an error alert to Telegram (routing OAuth/key alerts strictly to tech admin)."""
         try:
-            await self._send_admin_message(
-                text=f"⚠️ <b>Alerta del Agente</b>\n\n<pre>{html.escape(message)}</pre>"
-            )
+            text = f"⚠️ <b>Alerta del Agente</b>\n\n<pre>{html.escape(message)}</pre>"
+            if self._is_credential_or_oauth_alert(message):
+                await self._send_tech_admin_message(text=text)
+            else:
+                await self._send_admin_message(text=text)
         except Exception as notify_exc:
             logger.error("No se pudo enviar alerta de error por Telegram: %s", notify_exc)
 
@@ -4643,13 +4832,13 @@ class NelHealthCoachBot:
             if gst.enabled and (not gst.is_valid or gst.needs_renewal):
                 token_alerts.append("Token OAuth de Google Drive por renovar (revisa /token o consola)")
 
-        has_pending = bool(
+        has_editorial_pending = bool(
             overdue_pautas
             or unscheduled_pautas
             or pending_proposals
             or pending_ig
-            or token_alerts
         )
+        has_pending = bool(has_editorial_pending or token_alerts)
         return {
             "now": now,
             "overdue_pautas": overdue_pautas,
@@ -4658,6 +4847,7 @@ class NelHealthCoachBot:
             "pending_ig": pending_ig,
             "today_scheduled": today_scheduled,
             "token_alerts": token_alerts,
+            "has_editorial_pending": has_editorial_pending,
             "has_pending": has_pending,
         }
 
@@ -4666,6 +4856,7 @@ class NelHealthCoachBot:
         snapshot: dict[str, Any],
         *,
         slot_label: str = "",
+        include_token_alerts: bool = True,
     ) -> tuple[str, InlineKeyboardMarkup]:
         now: datetime = snapshot["now"]
         overdue_pautas: list[UnpublishedGuidelineItem] = snapshot["overdue_pautas"]
@@ -4673,8 +4864,14 @@ class NelHealthCoachBot:
         pending_proposals: list[ProposalSession] = snapshot["pending_proposals"]
         pending_ig: list[IgInteractionSession] = snapshot["pending_ig"]
         today_scheduled: list[str] = snapshot["today_scheduled"]
-        token_alerts: list[str] = snapshot["token_alerts"]
-        has_pending: bool = snapshot["has_pending"]
+        token_alerts: list[str] = snapshot["token_alerts"] if include_token_alerts else []
+        has_pending = bool(
+            overdue_pautas
+            or unscheduled_pautas
+            or pending_proposals
+            or pending_ig
+            or token_alerts
+        )
 
         title_label = slot_label.strip() or f"Resumen de pendientes ({now.strftime('%H:%M')})"
         if not has_pending:
@@ -4783,30 +4980,73 @@ class NelHealthCoachBot:
         slot_label: str = "",
         notify_when_empty: bool = False,
         reply_target: Any | None = None,
+        reply_chat_id: int | None = None,
     ) -> bool:
         """Build and send the compact actionable summary; stay silent when empty unless requested."""
         snapshot = await self._collect_daily_summary_snapshot()
-        if not snapshot["has_pending"] and not notify_when_empty:
-            logger.debug("Resumen '%s': sin pendientes; no se envía notificación.", slot_label)
-            return False
+        tech_ids = set(await self._resolve_tech_admin_chat_ids())
 
-        text, markup = self._format_daily_summary_html_and_markup(
-            snapshot,
-            slot_label=slot_label,
-        )
         if reply_target is not None:
+            resolved_chat_id = reply_chat_id
+            if not isinstance(resolved_chat_id, int):
+                candidate = getattr(reply_target, "chat_id", None)
+                if isinstance(candidate, int):
+                    resolved_chat_id = candidate
+                else:
+                    chat_obj = getattr(reply_target, "chat", None)
+                    chat_obj_id = getattr(chat_obj, "id", None)
+                    if isinstance(chat_obj_id, int):
+                        resolved_chat_id = chat_obj_id
+            include_tech = bool(isinstance(resolved_chat_id, int) and resolved_chat_id in tech_ids)
+            chat_has_pending = bool(
+                snapshot["has_editorial_pending"] or (include_tech and snapshot["token_alerts"])
+            )
+            if not chat_has_pending and not notify_when_empty:
+                logger.debug("Resumen '%s': sin pendientes; no se envía notificación.", slot_label)
+                return False
+            text, markup = self._format_daily_summary_html_and_markup(
+                snapshot,
+                slot_label=slot_label,
+                include_token_alerts=include_tech,
+            )
             await reply_target.reply_text(
                 text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=markup,
                 disable_web_page_preview=True,
             )
-        else:
-            await self._broadcast_admin_message(
-                text,
-                reply_markup=markup,
+            return True
+
+        if self.application is None:
+            raise RuntimeError("Telegram Application no inicializada.")
+
+        sent_any = False
+        for chat_id in self.settings.telegram_admin_chat_ids:
+            is_tech = chat_id in tech_ids
+            chat_has_pending = bool(
+                snapshot["has_editorial_pending"] or (is_tech and snapshot["token_alerts"])
             )
-        return True
+            if not chat_has_pending and not notify_when_empty:
+                continue
+            text, markup = self._format_daily_summary_html_and_markup(
+                snapshot,
+                slot_label=slot_label,
+                include_token_alerts=is_tech,
+            )
+            try:
+                await self.application.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                sent_any = True
+            except Exception as exc:
+                logger.warning("No se pudo enviar resumen diario a chat_id=%s: %s", chat_id, exc)
+        if not sent_any:
+            logger.debug("Resumen '%s': sin pendientes; no se envía notificación.", slot_label)
+        return sent_any
 
     async def _handle_summary_callback(
         self,
@@ -4866,10 +5106,13 @@ class NelHealthCoachBot:
             return
 
         if target == "refresh":
+            eff_chat = getattr(update, "effective_chat", None)
+            eff_chat_id = getattr(eff_chat, "id", None)
             await self.send_daily_summary(
                 slot_label="Resumen actualizado",
                 notify_when_empty=True,
                 reply_target=query.message,
+                reply_chat_id=eff_chat_id if isinstance(eff_chat_id, int) else None,
             )
 
     async def cmd_resumen(
@@ -4881,10 +5124,13 @@ class NelHealthCoachBot:
             return
         await update.effective_message.reply_text("📋 Preparando resumen de pendientes...")
         try:
+            eff_chat = getattr(update, "effective_chat", None)
+            eff_chat_id = getattr(eff_chat, "id", None)
             await self.send_daily_summary(
                 slot_label="Resumen de pendientes",
                 notify_when_empty=True,
                 reply_target=update.effective_message,
+                reply_chat_id=eff_chat_id if isinstance(eff_chat_id, int) else None,
             )
         except Exception as exc:
             logger.exception("Error ejecutando /resumen: %s", exc)
@@ -6481,8 +6727,13 @@ class NelHealthCoachBot:
             processed_count += 1
         return processed_count
 
-    async def check_meta_token_health(self, *, notify_always: bool = False) -> MetaTokenStatus:
-        """Inspect META_ACCESS_TOKEN expiry, auto-extend when possible, and alert admins if needed."""
+    async def check_meta_token_health(
+        self,
+        *,
+        notify_always: bool = False,
+        target_chat_id: int | None = None,
+    ) -> MetaTokenStatus:
+        """Inspect META_ACCESS_TOKEN expiry, auto-extend when possible, and alert tech admin if needed."""
         current_token = await asyncio.to_thread(self._get_effective_meta_token)
         env_token = self.settings.meta_access_token.strip()
         status = await check_and_refresh_meta_token(
@@ -6518,13 +6769,15 @@ class NelHealthCoachBot:
         )
 
         if status.refreshed:
-            await self._send_admin_message(
+            sent_id = await self._send_tech_admin_message(
                 "🔄 <b>META_ACCESS_TOKEN renovado automáticamente</b>\n\n"
                 f"• Nuevo vencimiento estimado: <b>{status.days_remaining} días</b> "
                 f"(<code>{html.escape(expires_iso)}</code>)\n"
-                "• Guardado automáticamente en <code>state.json</code>."
+                "• Guardado automáticamente en <code>state.json</code>.",
+                target_chat_id=target_chat_id,
             )
-            self.notified_meta_token_day = today_key
+            if sent_id is not None:
+                self.notified_meta_token_day = today_key
             return status
 
         should_alert = (
@@ -6569,12 +6822,21 @@ class NelHealthCoachBot:
                 )
                 + ("\n" + "\n".join(hint_lines) if hint_lines else "")
             )
-            await self._send_admin_message(msg)
-            self.notified_meta_token_day = today_key
+            sent_id = await self._send_tech_admin_message(
+                msg,
+                target_chat_id=target_chat_id,
+            )
+            if sent_id is not None:
+                self.notified_meta_token_day = today_key
         return status
 
-    async def check_google_oauth_health(self, *, notify_always: bool = False) -> GoogleOAuthStatus:
-        """Check Google OAuth user token validity/age and remind admins before 7-day Testing expiry."""
+    async def check_google_oauth_health(
+        self,
+        *,
+        notify_always: bool = False,
+        target_chat_id: int | None = None,
+    ) -> GoogleOAuthStatus:
+        """Check Google OAuth user token validity/age and remind tech admin before 7-day Testing expiry."""
         status = await asyncio.to_thread(
             check_google_oauth_token_health,
             self.settings.google_application_credentials,
@@ -6586,9 +6848,10 @@ class NelHealthCoachBot:
 
         if not status.enabled:
             if notify_always:
-                await self._send_admin_message(
+                await self._send_tech_admin_message(
                     "📁 <b>Google Drive Auth:</b> usando <code>Service Account</code> "
-                    "(sin <code>GOOGLE_OAUTH_CREDENTIALS</code> configurado)."
+                    "(sin <code>GOOGLE_OAUTH_CREDENTIALS</code> configurado).",
+                    target_chat_id=target_chat_id,
                 )
             return status
 
@@ -6626,8 +6889,12 @@ class NelHealthCoachBot:
                 f"• <b>Detalle:</b> {html.escape(status.message)}"
                 f"{steps if (not status.is_valid or status.needs_renewal or notify_always) else ''}"
             )
-            await self._send_admin_message(msg)
-            self.notified_google_oauth_day = today_key
+            sent_id = await self._send_tech_admin_message(
+                msg,
+                target_chat_id=target_chat_id,
+            )
+            if sent_id is not None:
+                self.notified_google_oauth_day = today_key
         return status
 
     async def cmd_id(
@@ -6638,7 +6905,12 @@ class NelHealthCoachBot:
         chat = update.effective_chat
         if chat is None or update.effective_message is None:
             return
-        authorized = chat.id in self.settings.telegram_admin_chat_ids
+        allowed_ids = set(self.settings.telegram_admin_chat_ids) | set(
+            self.settings.telegram_tech_admin_chat_ids
+        )
+        authorized = chat.id in allowed_ids
+        if authorized:
+            self._record_admin_profile_from_update(update)
         status_note = (
             "✅ Ya estás autorizado en este bot."
             if authorized
@@ -6657,10 +6929,25 @@ class NelHealthCoachBot:
         if not self._is_authorized_admin(update):
             return
 
+        chat = update.effective_chat
+        tech_ids = set(await self._resolve_tech_admin_chat_ids())
+        user_profile = self._extract_profile_from_obj(getattr(update, "effective_user", None))
+        is_tech_caller = bool(
+            (chat is not None and chat.id in tech_ids)
+            or self._profile_matches_tech_admin(user_profile)
+        )
+        if not is_tech_caller:
+            await update.effective_message.reply_text(
+                "🔐 Los recordatorios y renovaciones de OAuth y claves técnicas están configurados "
+                "únicamente para Julio (@j_adamm28)."
+            )
+            return
+
+        target_id = chat.id if chat is not None else None
         await update.effective_message.reply_text("🔐 Verificando estado de META_ACCESS_TOKEN y Google Drive OAuth...")
         try:
-            await self.check_meta_token_health(notify_always=True)
-            await self.check_google_oauth_health(notify_always=True)
+            await self.check_meta_token_health(notify_always=True, target_chat_id=target_id)
+            await self.check_google_oauth_health(notify_always=True, target_chat_id=target_id)
         except Exception as exc:
             logger.exception("Error ejecutando /token: %s", exc)
             await self.notify_error(f"Error consultando estado de credenciales: {exc}")
@@ -7292,6 +7579,11 @@ class NelHealthCoachBot:
         pending_ig = [s for s in self.pending_ig_interactions.values() if s.status == "pending"]
         scheduled_entries = await self._collect_scheduled_entries()
 
+        tech_ids = set(await self._resolve_tech_admin_chat_ids())
+        caller_chat = getattr(update, "effective_chat", None)
+        caller_id = getattr(caller_chat, "id", None)
+        is_tech_caller = isinstance(caller_id, int) and caller_id in tech_ids
+
         token_line = "• Meta Token: usa /token para verificar vencimiento"
         if self.last_meta_token_status is not None:
             st = self.last_meta_token_status
@@ -7307,7 +7599,10 @@ class NelHealthCoachBot:
             f"• Propuestas esperando aprobación: <b>{len(pending)}</b>",
             f"• Comentarios/DMs pendientes en memoria: <b>{len(pending_ig)}</b>",
             f"• Publicaciones programadas en cola: <b>{len(scheduled_entries)}</b>",
-            token_line,
+        ]
+        if is_tech_caller:
+            lines.append(token_line)
+        lines.extend([
             f"• Administradores configurados: <b>{len(self.settings.telegram_admin_chat_ids)} chat(s)</b>",
             f"• Meta Ads público guardado: <code>{html.escape(self.settings.meta_saved_audience_name)}</code>",
             (
@@ -7315,7 +7610,7 @@ class NelHealthCoachBot:
                 if self.settings.tiktok_enabled
                 else "• TikTok (@nelhealthcoachoficial, Orgánico): <i>Sin credenciales TIKTOK_* en .env</i>"
             ),
-        ]
+        ])
 
         if scheduled_entries:
             lines.append("\n<b>🕒 Cola programada:</b>")

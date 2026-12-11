@@ -126,6 +126,35 @@ class TestConfigValidation(unittest.TestCase):
                 with self.assertRaises(config.ConfigurationError):
                     config.load_settings(env_file)
 
+    def test_load_settings_parses_tech_admin_fields_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            sa = tmp / "sa.json"
+            sa.write_text("{}", encoding="utf-8")
+            env_file = tmp / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "GEMINI_API_KEY=k1",
+                        f"GOOGLE_APPLICATION_CREDENTIALS={sa}",
+                        "DRIVE_ROOT_FOLDER_ID=root123",
+                        "TELEGRAM_BOT_TOKEN=tg123",
+                        "TELEGRAM_ADMIN_CHAT_ID=12345",
+                        "TELEGRAM_TECH_ADMIN_CHAT_IDS=999, 888, 999",
+                        "TELEGRAM_TECH_ADMIN_USERNAMES=@j_adamm28, OtroUser",
+                        "TELEGRAM_TECH_ADMIN_NAMES=Julio José Adam Martínez",
+                        "META_ACCESS_TOKEN=meta123",
+                        "IG_USER_ID=ig123",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = config.load_settings(env_file)
+                self.assertEqual(settings.telegram_tech_admin_chat_ids, (999, 888))
+                self.assertEqual(settings.telegram_tech_admin_usernames, ("j_adamm28", "otrouser"))
+                self.assertEqual(settings.telegram_tech_admin_names, ("Julio José Adam Martínez",))
+
 
 class TestWeeklyReportAndScriptWorkflows(unittest.IsolatedAsyncioTestCase):
     async def test_weekly_report_happy_path(self) -> None:

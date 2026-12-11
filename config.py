@@ -23,6 +23,8 @@ DEFAULT_TIKTOK_PRIVACY_LEVEL = "PUBLIC_TO_EVERYONE"
 DEFAULT_TIMEZONE = "America/Caracas"
 DEFAULT_WEBSITE_URL = "https://nelhealthcoach.com"
 DEFAULT_RESOURCES_FOLDER_NAME = "Guías PDF y recursos"
+DEFAULT_TECH_ADMIN_USERNAMES = ("j_adamm28",)
+DEFAULT_TECH_ADMIN_NAMES = ("Julio José Adam Martínez",)
 
 
 def resolve_timezone(tz_name: str = DEFAULT_TIMEZONE) -> tzinfo:
@@ -60,6 +62,9 @@ class Settings:
     google_drive_impersonate_email: str = ""
     google_oauth_credentials: Path | None = None
     telegram_extra_admin_chat_ids: tuple[int, ...] = ()
+    telegram_tech_admin_chat_ids: tuple[int, ...] = ()
+    telegram_tech_admin_usernames: tuple[str, ...] = DEFAULT_TECH_ADMIN_USERNAMES
+    telegram_tech_admin_names: tuple[str, ...] = DEFAULT_TECH_ADMIN_NAMES
     meta_ad_account_id: str = ""
     meta_saved_audience_name: str = DEFAULT_META_SAVED_AUDIENCE_NAME
     meta_ads_beneficiary: str = ""
@@ -152,6 +157,9 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
     telegram_bot_token = _require_env("TELEGRAM_BOT_TOKEN", missing)
     telegram_chat_raw = _require_env("TELEGRAM_ADMIN_CHAT_ID", missing)
     extra_chats_raw = os.getenv("TELEGRAM_EXTRA_ADMIN_CHAT_IDS", "").strip()
+    tech_chats_raw = os.getenv("TELEGRAM_TECH_ADMIN_CHAT_IDS", "").strip()
+    tech_usernames_raw = os.getenv("TELEGRAM_TECH_ADMIN_USERNAMES", "").strip()
+    tech_names_raw = os.getenv("TELEGRAM_TECH_ADMIN_NAMES", "").strip()
 
     meta_access_token = _require_env("META_ACCESS_TOKEN", missing)
     ig_user_id = _require_env("IG_USER_ID", missing)
@@ -228,6 +236,32 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
                     f"TELEGRAM_EXTRA_ADMIN_CHAT_IDS contiene un ID inválido: '{part_clean}'."
                 ) from exc
 
+    tech_admin_ids: list[int] = []
+    if tech_chats_raw:
+        for part in tech_chats_raw.split(","):
+            part_clean = part.strip()
+            if not part_clean:
+                continue
+            try:
+                cid = int(part_clean)
+            except ValueError as exc:
+                raise ConfigurationError(
+                    f"TELEGRAM_TECH_ADMIN_CHAT_IDS contiene un ID inválido: '{part_clean}'."
+                ) from exc
+            if cid not in tech_admin_ids:
+                tech_admin_ids.append(cid)
+
+    tech_admin_usernames = tuple(
+        u.lstrip("@").strip().lower()
+        for u in tech_usernames_raw.split(",")
+        if u.lstrip("@").strip()
+    ) or DEFAULT_TECH_ADMIN_USERNAMES
+    tech_admin_names = tuple(
+        n.strip()
+        for n in tech_names_raw.split(",")
+        if n.strip()
+    ) or DEFAULT_TECH_ADMIN_NAMES
+
     try:
         webhook_port = int(webhook_port_raw)
         if not (1 <= webhook_port <= 65535):
@@ -266,6 +300,9 @@ def load_settings(env_path: str | Path | None = None) -> Settings:
         telegram_bot_token=telegram_bot_token,
         telegram_admin_chat_id=telegram_admin_chat_id,
         telegram_extra_admin_chat_ids=tuple(extra_admin_ids),
+        telegram_tech_admin_chat_ids=tuple(tech_admin_ids),
+        telegram_tech_admin_usernames=tech_admin_usernames,
+        telegram_tech_admin_names=tech_admin_names,
         meta_access_token=meta_access_token,
         ig_user_id=ig_user_id,
         meta_ad_account_id=meta_ad_account_id,

@@ -447,6 +447,12 @@ async def run_agent(settings: Settings) -> None:
         )
         logger.info("Bot de Telegram iniciado en modo polling.")
 
+        try:
+            tech_ids = await bot_controller._resolve_tech_admin_chat_ids()
+            logger.info("Administradores técnicos OAuth/claves resueltos: %s", tech_ids or "pendiente")
+        except Exception as tech_exc:
+            logger.warning("No se pudo resolver perfil de administrador técnico al iniciar: %s", tech_exc)
+
         scheduler.start()
         try:
             await bot_controller.rehydrate_scheduled_jobs()

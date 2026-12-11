@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from google.auth.exceptions import RefreshError
 
@@ -255,9 +256,26 @@ class TestGoogleOAuthHealthReminder(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bad_status.needs_renewal)
             self.assertIn("invalid_grant", bad_status.message)
 
-    async def test_bot_check_google_oauth_health_sends_developer_reminder(self) -> None:
+    async def test_bot_check_google_oauth_health_sends_developer_reminder_only_to_julio(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            # Add future third admin (Yisel) alongside Manuel and Julio
+            bot_ctrl.settings = type(bot_ctrl.settings)(
+                **{
+                    **{
+                        f: getattr(bot_ctrl.settings, f)
+                        for f in bot_ctrl.settings.__dataclass_fields__
+                    },
+                    "telegram_extra_admin_chat_ids": (1002, 1003),
+                }
+            )
+            mock_tg_bot.get_chat = AsyncMock(
+                side_effect=lambda cid: {
+                    1001: SimpleNamespace(id=1001, username="manuel_coach", full_name="Manuel Martínez"),
+                    1002: SimpleNamespace(id=1002, username="j_adamm28", full_name="Julio José Adam Martínez"),
+                    1003: SimpleNamespace(id=1003, username="yisel_team", full_name="Yisel"),
+                }[cid]
+            )
             warn_status = drive_service.GoogleOAuthStatus(
                 enabled=True,
                 is_valid=True,
@@ -270,12 +288,176 @@ class TestGoogleOAuthHealthReminder(unittest.IsolatedAsyncioTestCase):
             with patch("telegram_bot.check_google_oauth_token_health", return_value=warn_status):
                 await bot_ctrl.check_google_oauth_health()
 
-            self.assertEqual(mock_tg_bot.send_message.call_count, 2)
-            text = mock_tg_bot.send_message.call_args_list[0].kwargs["text"]
+            self.assertEqual(mock_tg_bot.send_message.call_count, 1)
+            sent_call = mock_tg_bot.send_message.call_args_list[0].kwargs
+            self.assertEqual(sent_call["chat_id"], 1002)
+            text = sent_call["text"]
             self.assertIn("RECORDATORIO", text)
             self.assertIn("scripts/google_oauth_setup.py", text)
             self.assertIn("ceo@nelhealthcoach.com", text)
             self.assertIn("systemctl restart nel-agent", text)
+            # Profile should be persisted in state.json so subsequent checks do not depend on get_chat
+            profiles = drive_service.get_admin_profiles(bot_ctrl.settings.state_file_path)
+            self.assertEqual(profiles["1002"]["username"], "j_adamm28")
+
+    async def test_oauth_and_meta_key_reminders_never_leak_to_manuel_or_yisel(self) -> None:
+        from meta_publisher import MetaTokenStatus
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            bot_ctrl, mock_tg_bot = _make_bot(tmp)
+            # 1001 = Manuel, 1002 = Julio (matched only by full_name without accents/case), 1003 = Yisel
+            bot_ctrl.settings = type(bot_ctrl.settings)(
+                **{
+                    **{
+                        f: getattr(bot_ctrl.settings, f)
+                        for f in bot_ctrl.settings.__dataclass_fields__
+                    },
+                    "telegram_extra_admin_chat_ids": (1002, 1003),
+                }
+            )
+            # Without any resolved profile or TELEGRAM_TECH_ADMIN_CHAT_IDS, alerts must NOT broadcast to Manuel/Yisel
+            expiring_meta = MetaTokenStatus(
+                is_valid=True,
+                is_permanent=False,
+                expires_at=int((datetime.now(timezone.utc) + timedelta(days=3)).timestamp()),
+                days_remaining=3,
+                refreshed=False,
+                active_token="meta-tok",
+                message="Token próximo a vencer",
+            )
+            with patch("telegram_bot.check_and_refresh_meta_token", AsyncMock(return_value=expiring_meta)):
+                await bot_ctrl.check_meta_token_health()
+            self.assertEqual(mock_tg_bot.send_message.call_count, 0)
+            self.assertEqual(bot_ctrl.notified_meta_token_day, "")
+
+            # Once Julio interacts with the bot (even without username, matching full_name), only Julio gets reminders
+            julio_update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1002),
+                effective_user=SimpleNamespace(id=1002, full_name="Julio Jose Adam Martinez"),
+            )
+            self.assertTrue(bot_ctrl._is_authorized_admin(julio_update))
+
+            with patch("telegram_bot.check_and_refresh_meta_token", AsyncMock(return_value=expiring_meta)):
+                await bot_ctrl.check_meta_token_health()
+            self.assertEqual(mock_tg_bot.send_message.call_count, 1)
+            self.assertEqual(mock_tg_bot.send_message.call_args_list[0].kwargs["chat_id"], 1002)
+            self.assertIn("META_ACCESS_TOKEN vence en 3 día(s)", mock_tg_bot.send_message.call_args_list[0].kwargs["text"])
+
+            # Runtime OAuth/token error via notify_error also goes ONLY to Julio; generic error goes to all 3 admins
+            mock_tg_bot.send_message.reset_mock()
+            await bot_ctrl.notify_error("DriveOAuthExpiredError: invalid_grant en oauth_token.json")
+            self.assertEqual(mock_tg_bot.send_message.call_count, 1)
+            self.assertEqual(mock_tg_bot.send_message.call_args_list[0].kwargs["chat_id"], 1002)
+
+            mock_tg_bot.send_message.reset_mock()
+            await bot_ctrl.notify_error("Error subiendo video MP4 a Instagram Graph API")
+            self.assertEqual(mock_tg_bot.send_message.call_count, 3)
+
+    async def test_cmd_token_and_daily_summary_hide_oauth_alerts_from_manuel_and_yisel(self) -> None:
+        from drive_service import MonthFolderResolution
+        from meta_publisher import MetaTokenStatus
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot_ctrl, mock_tg_bot = _make_bot(Path(tmpdir))
+            bot_ctrl.settings = type(bot_ctrl.settings)(
+                **{
+                    **{
+                        f: getattr(bot_ctrl.settings, f)
+                        for f in bot_ctrl.settings.__dataclass_fields__
+                    },
+                    "telegram_extra_admin_chat_ids": (1002, 1003),
+                    "telegram_tech_admin_chat_ids": (1002,),
+                }
+            )
+            bot_ctrl.last_meta_token_status = MetaTokenStatus(
+                is_valid=True,
+                is_permanent=False,
+                expires_at=int((datetime.now(timezone.utc) + timedelta(days=2)).timestamp()),
+                days_remaining=2,
+                refreshed=False,
+                active_token="meta-tok",
+                message="Por vencer",
+            )
+            bot_ctrl.last_google_oauth_status = drive_service.GoogleOAuthStatus(
+                enabled=True,
+                is_valid=True,
+                age_days=6.0,
+                days_until_7d_expiry=1,
+                needs_renewal=True,
+                token_path="credentials/oauth_token.json",
+                message="Por vencer",
+            )
+
+            # Scheduled morning summary (notify_when_empty=False) with ONLY token alerts:
+            # Julio (1002) receives it with Alertas técnicas; Manuel (1001) and Yisel (1003) receive NOTHING
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS DEL MES ==="
+            ), patch("telegram_bot.list_month_media_files", return_value=[]), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                sent = await bot_ctrl.send_daily_summary(
+                    slot_label="Resumen de la mañana (08:30)",
+                    notify_when_empty=False,
+                )
+            self.assertTrue(sent)
+            self.assertEqual(mock_tg_bot.send_message.call_count, 1)
+            self.assertEqual(mock_tg_bot.send_message.call_args_list[0].kwargs["chat_id"], 1002)
+            self.assertIn("Alertas técnicas", mock_tg_bot.send_message.call_args_list[0].kwargs["text"])
+
+            # Evening summary (notify_when_empty=True): Manuel & Yisel get "Todo al día" WITHOUT Alertas técnicas
+            mock_tg_bot.send_message.reset_mock()
+            with patch("telegram_bot.ensure_current_month_folder", return_value=MonthFolderResolution("m1", False)), patch(
+                "telegram_bot.get_monthly_guidelines", return_value="=== PAUTAS DEL MES ==="
+            ), patch("telegram_bot.list_month_media_files", return_value=[]), patch(
+                "telegram_bot.fetch_recent_instagram_media", AsyncMock(return_value=[])
+            ):
+                await bot_ctrl.send_daily_summary(
+                    slot_label="Resumen de cierre (20:00)",
+                    notify_when_empty=True,
+                )
+            self.assertEqual(mock_tg_bot.send_message.call_count, 3)
+            by_chat = {c.kwargs["chat_id"]: c.kwargs["text"] for c in mock_tg_bot.send_message.call_args_list}
+            self.assertIn("Alertas técnicas", by_chat[1002])
+            self.assertNotIn("Alertas técnicas", by_chat[1001])
+            self.assertIn("Todo al día", by_chat[1001])
+            self.assertNotIn("Alertas técnicas", by_chat[1003])
+
+            # /token called by Manuel (1001) declines politely without triggering alerts
+            manuel_msg = MagicMock()
+            manuel_msg.reply_text = AsyncMock()
+            manuel_upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1001),
+                effective_user=SimpleNamespace(id=1001, username="manuel", full_name="Manuel Martínez"),
+                effective_message=manuel_msg,
+            )
+            mock_tg_bot.send_message.reset_mock()
+            await bot_ctrl.cmd_token(manuel_upd, SimpleNamespace())
+            manuel_msg.reply_text.assert_awaited_once()
+            self.assertIn("@j_adamm28", manuel_msg.reply_text.call_args.args[0])
+            self.assertEqual(mock_tg_bot.send_message.call_count, 0)
+
+            # /token called by Julio (1002) sends status ONLY to Julio
+            julio_msg = MagicMock()
+            julio_msg.reply_text = AsyncMock()
+            julio_upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=1002),
+                effective_user=SimpleNamespace(id=1002, username="j_adamm28", full_name="Julio José Adam Martínez"),
+                effective_message=julio_msg,
+            )
+            with patch(
+                "telegram_bot.check_and_refresh_meta_token",
+                AsyncMock(return_value=bot_ctrl.last_meta_token_status),
+            ), patch(
+                "telegram_bot.check_google_oauth_token_health",
+                return_value=bot_ctrl.last_google_oauth_status,
+            ):
+                await bot_ctrl.cmd_token(julio_upd, SimpleNamespace())
+            self.assertEqual(mock_tg_bot.send_message.call_count, 2)
+            self.assertEqual(
+                {c.kwargs["chat_id"] for c in mock_tg_bot.send_message.call_args_list},
+                {1002},
+            )
 
 
 if __name__ == "__main__":
