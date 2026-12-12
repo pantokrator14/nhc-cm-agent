@@ -138,11 +138,92 @@ class TestStoryTelegramDisplayAndBuild(unittest.TestCase):
 
             card_html = bot_ctrl._format_session_html(session)
             self.assertIn("Historia IG (24h)", card_html)
-            self.assertIn("STORIES", card_html)
-            self.assertIn("las Historias de Instagram no se publican en TikTok", card_html)
+            self.assertNotIn("Formato:", card_html)
+            self.assertNotIn("TikTok (Orgánico)", card_html)
+            self.assertNotIn("Gancho / Título", card_html)
+            self.assertNotIn("Palabra clave (IG)", card_html)
+            self.assertNotIn("Enlace DM", card_html)
+            self.assertNotIn("Respuesta pública", card_html)
+            self.assertNotIn("Mensaje DM automático", card_html)
             self.assertIn("Nota / Comentario opcional", card_html)
             self.assertNotIn("Caption sugerido", card_html)
             self.assertNotIn("Ubicación (IG)", card_html)
+
+            # Non-story reel WITHOUT keyword CTA omits format, location, tiktok, hook, and all 4 CTA fields
+            from telegram_bot import ProposalSession
+
+            reel_no_cta = gemini_agent.PostProposal(
+                content_summary="Reel sobre hidratación.",
+                has_presenter_on_camera=True,
+                post_category="MAIN",
+                short_title="PRIMITIVOS",
+                hook_title="Tu cuerpo no está enfermo.",
+                caption="Cuida tu biología.\n\nRecuerda, tu comida, tu mejor medicina.",
+                hashtags="#NelHealthCoach #Salud #Nutricion #Habitos #Energia",
+                trend_alignment="Reel directo.",
+                media_type="REELS",
+                scheduled_time="2026-12-16T19:00:00-04:00",
+                schedule_reasoning="Miércoles 16/12.",
+                promote_in_ads=False,
+                ads_daily_budget_usd=0.0,
+                ads_duration_days=0,
+                ads_recommendation="Orgánico.",
+                has_keyword_cta=False,
+                keyword="",
+                target_link="",
+                dm_message="",
+                public_reply_text="",
+                publish_to_tiktok=True,
+                tiktok_caption="Para TikTok",
+            )
+            no_cta_card = bot_ctrl._format_session_html(
+                ProposalSession(
+                    proposal_id="p_no_cta",
+                    month_folder_id="m1",
+                    file_metadata={"id": "f1", "name": "11. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+                    guidelines_text="=== PAUTAS ===",
+                    proposal=reel_no_cta,
+                )
+            )
+            for omitted in (
+                "Formato:",
+                "Ubicación (IG)",
+                "TikTok (Orgánico)",
+                "Gancho / Título",
+                "Palabra clave (IG)",
+                "Enlace DM",
+                "Respuesta pública",
+                "Mensaje DM automático",
+            ):
+                self.assertNotIn(omitted, no_cta_card)
+            self.assertIn("Caption sugerido:", no_cta_card)
+
+            # Non-story reel WITH keyword CTA shows ONLY proposed CTA fields while keeping omitted fields hidden
+            reel_with_cta = reel_no_cta.model_copy(
+                update={
+                    "has_keyword_cta": True,
+                    "keyword": "ORIGEN",
+                    "target_link": "https://nelhealthcoach.com",
+                    "public_reply_text": "¡Revisa tu DM!",
+                    "dm_message": "Hola, te comparto los pasos.",
+                }
+            )
+            cta_card = bot_ctrl._format_session_html(
+                ProposalSession(
+                    proposal_id="p_with_cta",
+                    month_folder_id="m1",
+                    file_metadata={"id": "f2", "name": "11. PRIMITIVOS.mp4", "mimeType": "video/mp4"},
+                    guidelines_text="=== PAUTAS ===",
+                    proposal=reel_with_cta,
+                )
+            )
+            for omitted in ("Formato:", "Ubicación (IG)", "TikTok (Orgánico)", "Gancho / Título"):
+                self.assertNotIn(omitted, cta_card)
+            self.assertIn("Palabra clave (IG):", cta_card)
+            self.assertIn("ORIGEN", cta_card)
+            self.assertIn("Enlace DM:", cta_card)
+            self.assertIn("Respuesta pública:", cta_card)
+            self.assertIn("Mensaje DM automático:", cta_card)
 
             story_lines = drive_service.format_guideline_entry_lines(
                 doc_header="Historia 1: Orinar",

@@ -430,6 +430,7 @@ def _format_proposal_html(
     saved_audience_name: str = "mujeres",
     tiktok_configured: bool = False,
 ) -> str:
+    del tiktok_configured  # TikTok line omitted from proposal card for conciseness
     p = session.proposal
     raw_fname = str(session.file_metadata.get("name", "Sin nombre"))
     filename = (
@@ -439,8 +440,6 @@ def _format_proposal_html(
     )
     is_carousel = _is_carousel_metadata(session.file_metadata)
     carousel_items = session.file_metadata.get("carousel_items") or []
-    is_video = _is_video_metadata(session.file_metadata)
-    media_type = html.escape(p.media_type)
     if p.media_type == "STORIES":
         category_label = "Historia IG (24h)"
     else:
@@ -462,32 +461,18 @@ def _format_proposal_html(
         ads_badge = "⚪ Orgánico (no promocionar)"
     ads_detail = html.escape(p.ads_recommendation) if p.ads_recommendation else ""
 
-    if p.media_type == "STORIES":
-        tiktok_badge = "⚪ No aplica (las Historias de Instagram no se publican en TikTok)"
-    elif is_carousel:
-        tiktok_badge = "⚪ No aplica (TikTok vía API solo admite videos MP4, no carruseles)"
-    elif not is_video:
-        tiktok_badge = "⚪ No aplica (TikTok vía API solo admite videos MP4)"
-    elif not p.publish_to_tiktok:
-        tiktok_badge = "⚪ Omitido (solo Instagram)"
-    elif tiktok_configured:
-        tiktok_badge = "✅ SÍ — Orgánico (sin pauta pagada)"
-    else:
-        tiktok_badge = "🟡 Listo en orgánico (falta configurar TIKTOK_* en .env)"
+    cta_lines: list[str] = []
+    if p.has_keyword_cta:
+        if p.keyword:
+            cta_lines.append(f"🔑 <b>Palabra clave (IG):</b> <code>{html.escape(p.keyword)}</code>")
+        if p.target_link:
+            cta_lines.append(f"🔗 <b>Enlace DM:</b> {html.escape(p.target_link)}")
+        if p.public_reply_text:
+            cta_lines.append(f"💬 <b>Respuesta pública:</b> {html.escape(p.public_reply_text)}")
+        if p.dm_message:
+            cta_lines.append(f"✉️ <b>Mensaje DM automático:</b>\n<i>{html.escape(p.dm_message)}</i>")
+    cta_block = ("\n".join(cta_lines) + "\n") if cta_lines else ""
 
-    hook_title = html.escape(p.hook_title) if p.hook_title else "N/A"
-    keyword_display = html.escape(p.keyword) if p.has_keyword_cta and p.keyword else "Ninguna"
-    link_display = html.escape(p.target_link) if p.has_keyword_cta and p.target_link else "N/A"
-    reply_display = (
-        html.escape(p.public_reply_text)
-        if p.has_keyword_cta and p.public_reply_text
-        else "N/A"
-    )
-    dm_message_display = (
-        f"\n<i>{html.escape(p.dm_message)}</i>"
-        if p.has_keyword_cta and p.dm_message
-        else " N/A"
-    )
     caption = html.escape(p.caption)
     hashtag_list = p.hashtags.split()
     hashtags = html.escape(p.hashtags)
@@ -509,12 +494,6 @@ def _format_proposal_html(
         else ""
     )
 
-    location_line = (
-        "📍 <b>Ubicación (IG):</b> California\n"
-        if p.media_type != "STORIES"
-        else ""
-    )
-
     if p.media_type == "STORIES":
         meta_block = (
             f"<b>{html.escape(header)}</b>\n\n"
@@ -524,14 +503,12 @@ def _format_proposal_html(
             + tech_line
             + f"🎥 <b>Contenido analizado:</b> <i>{content_summary}</i>\n"
             f"🏷️ <b>Cadencia / Título:</b> {category_label} — {short_title}\n"
-            f"🎬 <b>Formato:</b> {media_type}\n"
             f"🕒 <b>Fecha y hora sugerida:</b> <code>{scheduled_time}</code>\n"
             + (f"   <i>{schedule_reasoning}</i>\n" if schedule_reasoning else "")
             + (f"📈 <b>Tendencia aplicada:</b> <i>{trend_alignment}</i>\n" if trend_alignment else "")
-            + f"🎯 <b>Gancho / Título:</b> {hook_title}\n"
-            f"📣 <b>Meta Ads (IG):</b> {html.escape(ads_badge)}\n"
+            + f"📣 <b>Meta Ads (IG):</b> {html.escape(ads_badge)}\n"
             + (f"   <i>{ads_detail}</i>\n" if ads_detail else "")
-            + f"🎵 <b>TikTok (Orgánico):</b> {html.escape(tiktok_badge)}\n\n"
+            + "\n"
             + (
                 "💬 <b>Nota / Comentario opcional (las Historias no llevan caption):</b>\n"
                 if caption
@@ -549,20 +526,13 @@ def _format_proposal_html(
             + tech_line
             + f"🎥 <b>Contenido analizado:</b> <i>{content_summary}</i>\n"
             f"🏷️ <b>Cadencia / Título:</b> {category_label} — {short_title}\n"
-            f"🎬 <b>Formato:</b> {media_type}\n"
-            + location_line
-            + f"🕒 <b>Fecha y hora sugerida:</b> <code>{scheduled_time}</code>\n"
+            f"🕒 <b>Fecha y hora sugerida:</b> <code>{scheduled_time}</code>\n"
             + (f"   <i>{schedule_reasoning}</i>\n" if schedule_reasoning else "")
             + (f"📈 <b>Tendencia aplicada:</b> <i>{trend_alignment}</i>\n" if trend_alignment else "")
-            + f"🎯 <b>Gancho / Título:</b> {hook_title}\n"
-            f"📣 <b>Meta Ads (IG):</b> {html.escape(ads_badge)}\n"
+            + f"📣 <b>Meta Ads (IG):</b> {html.escape(ads_badge)}\n"
             + (f"   <i>{ads_detail}</i>\n" if ads_detail else "")
-            + f"🎵 <b>TikTok (Orgánico):</b> {html.escape(tiktok_badge)}\n"
-            f"🔑 <b>Palabra clave (IG):</b> <code>{keyword_display}</code>\n"
-            f"🔗 <b>Enlace DM:</b> {link_display}\n"
-            f"💬 <b>Respuesta pública:</b> {reply_display}\n"
-            f"✉️ <b>Mensaje DM automático:</b>{dm_message_display}\n\n"
-            f"📝 <b>Caption sugerido:</b>\n"
+            + cta_block
+            + "\n📝 <b>Caption sugerido:</b>\n"
         )
         hashtags_block = (
             f"\n\n🏷️ <b>Hashtags ({len(hashtag_list)}/{MAX_INSTAGRAM_HASHTAGS}):</b>\n{hashtags}"
